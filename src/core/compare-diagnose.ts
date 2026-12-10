@@ -457,6 +457,8 @@ export interface Audit {
 	/** Drift findings for auto-layout containers */
 	layout: string[];
 	missing: DiagLayer[];
+	/** The page elements the pairs were chosen from */
+	elements?: DomElement[];
 }
 
 /**
@@ -683,7 +685,7 @@ export function auditPairs(layersIn: DiagLayer[], elements: DomElement[]): Audit
 		};
 		if (invisible("w") && invisible("h")) { const kept = list.filter((i) => !i.startsWith("Size")); kept.length ? issues.set(id, kept) : issues.delete(id); }
 	}
-	return { pairs, gapContainers, figmaTexts, fontsBroken, reportGeometry, issues, layout, missing };
+	return { pairs, gapContainers, figmaTexts, fontsBroken, reportGeometry, issues, layout, missing, elements };
 }
 
 function isDescendant(l: DiagLayer, ancestorId: string, byId: Map<string, DiagLayer>): boolean {
@@ -740,12 +742,14 @@ export function diagnoseHotspot(spot: DiagHotspot, layers: DiagLayer[], elements
 		let target = missingHere.sort((a, b) => a.w * a.h - b.w * b.h)[0];
 		// Report the whole missing block (a list row), not each of its children
 		while (target?.parent && missingIds.has(target.parent)) target = layers.find((l) => l.id === target!.parent)!;
+		if (target && iconHost(target, new Map(layers.map((l) => [l.id, l])), audit)) { spot.minor = true; spot.issues = []; spot.advice = "Icon detail: drawn by its icon element; the pixel difference is rendering."; return; }
 		if (target) issues.push(`Missing: Figma ${displayName(target, layers)} (${fmtBox(target)}) is not in the page — add it.`);
 		else issues.push(`Missing colour ${spot.lostColor} at ${fmtBox(area)} over ${name} — part of it (icon, text, fill) is not drawn.`);
 	}
 	if (!el && !issues.length) {
 		let top: DiagLayer | undefined = missingIds.has(layer.id) ? layer : undefined;
 		while (top?.parent && missingIds.has(top.parent)) top = layers.find((l) => l.id === top!.parent);
+		if (iconHost(top ?? layer, new Map(layers.map((l) => [l.id, l])), audit)) { spot.minor = true; spot.issues = []; spot.advice = "Icon detail: drawn by its icon element; the pixel difference is rendering."; return; }
 		issues.push(top ? `Missing: Figma ${displayName(top, layers)} (${fmtBox(top)}) is not in the page — add it.` : `No page element matches Figma ${name} (${fmtBox(layer)}) — it is missing, renamed or placed elsewhere.`);
 	}
 	if (el && pair) issues.push(...(audit.issues.get(layer.id) || []));
@@ -780,6 +784,29 @@ export function diagnoseHotspot(spot: DiagHotspot, layers: DiagLayer[], elements
  * Thin or small details (ring arcs, badges, icons) may not form a hotspot. Layers whose own
  * box differs a lot, with nothing else explaining it, get a pixel-based instruction.
  */
+const VECTOR_TYPES = new Set(["VECTOR", "BOOLEAN_OPERATION", "STAR", "POLYGON", "ELLIPSE", "LINE", "RECTANGLE"]);
+
+/**
+ * A vector inside an icon is drawn by the element its nearest paired ancestor
+ * renders as (an <img>, an inline <svg>, a small leaf box), not by an element of
+ * its own: it isn't missing just because nothing pairs with it.
+ */
+function iconHost(layer: DiagLayer, byId: Map<string, DiagLayer>, audit: Audit): { el: DomElement } | undefined {
+	if (!VECTOR_TYPES.has(layer.type)) return undefined;
+	const inside = (l: Box, el: Box) => l.x >= el.x - 2 && l.y >= el.y - 2 && l.x + l.w <= el.x + el.w + 2 && l.y + l.h <= el.y + el.h + 2;
+	let icon: DiagLayer | undefined;
+	for (let a = layer.parent ? byId.get(layer.parent) : undefined; a; a = a.parent ? byId.get(a.parent) : undefined) {
+		const q = audit.pairs.get(a.id);
+		if (q && inside(layer, q.el) && q.el.w <= 64 && q.el.h <= 64 && Math.abs(q.dx) < 1.5 && Math.abs(q.dy) < 1.5) return q;
+		if (a.w <= 64 && a.h <= 64) icon = a;
+		if (q || a.w > 64 || a.h > 64) break;
+	}
+	// The icon box itself is not paired: an unpaired small element in its place draws it
+	if (!icon) return undefined;
+	const el = audit.elements?.find((e) => e.i >= 0 && e.w <= 64 && e.h <= 64 && iou(e, icon!) > 0.5 && inside(layer, e));
+	return el ? { el } : undefined;
+}
+
 export function scanLayers(audit: Audit, layers: DiagLayer[], diffs: Map<string, { mean: number; strong: number; count: number; peak?: number }>, spots: DiagHotspot[] = []): void {
 	const byId = new Map(layers.map((l) => [l.id, l]));
 	const textLayers = layers.filter((t) => t.props?.text);
@@ -818,7 +845,7 @@ export function scanLayers(audit: Audit, layers: DiagLayer[], diffs: Map<string,
 			// Only an element that renders no other layer can be "drawing" this one
 			// An element covering the layer that stayed in place probably draws it too (one div for ring track + progress);
 			// an element that only moved into this spot (a list row after a missing one) does not
-			const host = [...audit.pairs.values()].find((q) => q.layer.depth > 0 && iou(q.el, top) > 0.7 && Math.abs(q.dx) < 1.5 && Math.abs(q.dy) < 1.5);
+			const host = [...audit.pairs.values()].find((q) => q.layer.depth > 0 && iou(q.el, top) > 0.7 && Math.abs(q.dx) < 1.5 && Math.abs(q.dy) < 1.5) ?? iconHost(top, byId, audit);
 			// Redrawn by another element (one div for track + progress): only when clearly different
 			if (host && !(m.mean > 12 || (m.strong > 0.05 && m.count > 60))) continue;
 			const arc = top.props?.arc ? ` Figma draws an arc of ${top.props.arc.sweep}° (${Math.round((Math.abs(top.props.arc.sweep) / 360) * 100)}% of the circle)${top.props.arc.inner ? `, inner radius ${Math.round(top.props.arc.inner * 100)}%` : ""}.` : "";
