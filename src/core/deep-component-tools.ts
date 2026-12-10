@@ -14,6 +14,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { createChildLogger } from "./logger.js";
 import { collectWebHints, compactDeepTree, countImageFills, writeDeepAssets } from "./deep-export.js";
+import { deepTreeToSpec, SPEC_LEGEND } from "./deep-spec.js";
 
 const logger = createChildLogger({ component: "deep-component-tools" });
 
@@ -26,7 +27,7 @@ export function registerDeepComponentTools(
 		"figma_get_component_for_development_deep",
 		{
 			description:
-				"Get a deeply nested component tree with full visual properties, resolved design token names, instance references, prototype interactions, and annotations at every level. Uses the Desktop Bridge Plugin API for unlimited depth traversal — essential for complex components like data tables, nested menus, date pickers, and compound form fields where the standard depth-4 REST API tool misses deeper structure. Returns boundVariables resolved to actual token names (not just IDs), mainComponent references for INSTANCE nodes, and reactions for interaction states. Geometry for layout: every node below the root has x/y relative to its parent (use them for layers outside auto layout), plus rotation, arcData for ring/pie ellipses (with startDeg/sweepDeg for CSS conic-gradient), dashPattern, strokeAlign and constraints. Icons and other pure vector art (including icon-font glyphs such as SF Symbols, flagged glyphIcon) come back as ready SVG markup in `svg` (their VECTOR children are not listed, as they carry no path data); `svgOffset` is where the SVG's top-left sits relative to the node box when they differ (effects, paths smaller than the box). Pass exportSvg: false to skip that. Pass assetsDir to save every image fill (original bytes, deduplicated by hash — works for layers clipped out of view, apply the paint's imageTransform/scaleMode yourself) and every SVG as files; the tree then references them as `file` / `svgFile`. `webHints` lists constructs that need care in CSS (blend modes next to background blur, clipped blurred layers, glyph icons, blur radius mapping). Output is compacted by default (nulls, empty objects and Figma defaults removed). Pass css: true to also get Figma's generated CSS for the node and up to 40 layers. Requires Desktop Bridge plugin. For simpler components (depth ≤ 4), use figma_get_component_for_development instead.",
+				"Get a deeply nested component tree with full visual properties, resolved design token names, instance references, prototype interactions, and annotations at every level. Uses the Desktop Bridge Plugin API for unlimited depth traversal — essential for complex components like data tables, nested menus, date pickers, and compound form fields where the standard depth-4 REST API tool misses deeper structure. Returns boundVariables resolved to actual token names (not just IDs), mainComponent references for INSTANCE nodes, and reactions for interaction states. Geometry for layout: every node below the root has x/y relative to its parent (use them for layers outside auto layout), plus rotation, arcData for ring/pie ellipses (with startDeg/sweepDeg for CSS conic-gradient), dashPattern, strokeAlign and constraints. Icons and other pure vector art (including icon-font glyphs such as SF Symbols, flagged glyphIcon) come back as ready SVG markup in `svg` (their VECTOR children are not listed, as they carry no path data); `svgOffset` is where the SVG's top-left sits relative to the node box when they differ (effects, paths smaller than the box). Pass exportSvg: false to skip that. Pass assetsDir to save every image fill (original bytes, deduplicated by hash — works for layers clipped out of view, apply the paint's imageTransform/scaleMode yourself) and every SVG as files; the tree then references them as `file` / `svgFile`. `webHints` lists constructs that need care in CSS (blend modes next to background blur, clipped blurred layers, glyph icons, blur radius mapping). Output is compacted by default (nulls, empty objects and Figma defaults removed). Pass css: true to also get Figma's generated CSS for the node and up to 40 layers. Pass format: 'spec' for a dense one-line-per-layer text spec (sizes, flex layout, tokens, type, content) — about 10x smaller than the JSON and smaller than a screenshot; prefer it for writing code and for briefing subagents. Requires Desktop Bridge plugin. For simpler components (depth ≤ 4), use figma_get_component_for_development instead.",
 			inputSchema: z.object({
 				nodeId: z
 					.string()
@@ -51,13 +52,17 @@ export function registerDeepComponentTools(
 					.string()
 					.optional()
 					.describe("Local Mode only: directory to write assets into (created if missing). Image fills go to images/<hash>.<ext>, SVGs to svg/<name>-<id>.svg; the tree then points at them via `file` and `svgFile` (relative to this directory)."),
+				format: z
+					.enum(["json", "spec"])
+					.optional()
+					.describe('"json" (default): the full tree. "spec": one line per layer, about 10x smaller — enough to write the code; pass to subagents instead of screenshots.'),
 				compact: z.preprocess(
 					(v) => (v === "false" ? false : v === "true" ? true : v),
 					z.boolean().optional().default(true),
 				).describe("Drop nulls, empty objects and Figma defaults (visible: true, blendMode: NORMAL, opacity: 1) and round float noise (default: true)."),
 			}),
 		},
-		async ({ nodeId, depth = 10, css = false, exportSvg = true, assetsDir, compact = true }) => {
+		async ({ nodeId, depth = 10, css = false, exportSvg = true, assetsDir, compact = true, format = "json" }) => {
 			try {
 				// depth <= 0 => unlimited (no clamp); positive values pass through as-is.
 				const unlimited = depth <= 0;
@@ -82,7 +87,30 @@ export function registerDeepComponentTools(
 				const imagesSkipped = data._imagesSkipped || 0;
 				const assets = assetsDir ? writeDeepAssets(data, assetsDir) : null;
 				const webHints = collectWebHints(data);
-				if (compact) data = compactDeepTree(data);
+				if (compact || format === "spec") data = compactDeepTree(data);
+
+				if (format === "spec") {
+					const { spec, svgs } = deepTreeToSpec(data);
+					const notes = [
+						assets ? `Assets saved to ${assets.dir} (svg:/image: paths are relative to it).` : null,
+						!assets && imageFills ? `${imageFills} image fill(s) — pass assetsDir to save them as files.` : null,
+						imagesSkipped ? `${imagesSkipped} image(s) were too large to transfer — target a child node.` : null,
+						data._svgSkipped ? `${data._svgSkipped} more vector nodes were not exported (200 per call).` : null,
+					].filter(Boolean);
+					return {
+						content: [{
+							type: "text" as const,
+							text: JSON.stringify({
+								nodeId,
+								legend: SPEC_LEGEND,
+								spec,
+								...(Object.keys(svgs).length ? { svgs } : {}),
+								...(webHints.length ? { webHints } : {}),
+								...(notes.length ? { notes } : {}),
+							}),
+						}],
+					};
+				}
 
 				// Measure response size and warn if large
 				const responseJson = JSON.stringify(data);

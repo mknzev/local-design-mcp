@@ -1367,6 +1367,26 @@
         pairStatus.textContent = 'Start the server in Figma MCP Desktop, then click Connect.';
       }
 
+      // Figma MCP Desktop: the key is built in, so there is nothing for the user to
+      // type. Connect on open and come back on our own after the server restarts.
+      var autoRetryTimer = null, autoRetryCount = 0;
+      var AUTO_RETRY_DELAYS = [1000, 2000, 3000, 5000];
+      function managedConnectNow() {
+        if (pairingSocket || activeConnections.length || userPaused) return;
+        if (typeof pairForm.requestSubmit === 'function') pairForm.requestSubmit();
+        else pairForm.dispatchEvent(new Event('submit', { cancelable: true }));
+      }
+      function scheduleManagedRetry() {
+        if (!managedDesktop || userPaused || autoRetryTimer) return;
+        var delay = AUTO_RETRY_DELAYS[Math.min(autoRetryCount, AUTO_RETRY_DELAYS.length - 1)];
+        autoRetryCount++;
+        autoRetryTimer = setTimeout(function() { autoRetryTimer = null; managedConnectNow(); }, delay);
+      }
+      function cancelManagedRetry() {
+        if (autoRetryTimer) clearTimeout(autoRetryTimer);
+        autoRetryTimer = null;
+      }
+
       pairForm.addEventListener('submit', function(event) {
         event.preventDefault();
         if (pairingSocket || activeConnections.length) return;
@@ -1406,7 +1426,8 @@
         socket.onclose = function() {
           clearTimeout(timeout);
           pairingSocket = null;
-          pairStatus.textContent = managedDesktop ? 'Connection failed. Check Figma MCP Desktop.' : 'Pairing failed. Restart the MCP server for a new code.';
+          pairStatus.textContent = managedDesktop ? 'Waiting for Figma MCP Desktop… (start the server there)' : 'Pairing failed. Restart the MCP server for a new code.';
+          scheduleManagedRetry();
         };
         socket.onmessage = function(event) {
           var hello;
@@ -1419,6 +1440,8 @@
           clearTimeout(timeout);
           pairingSocket = null;
           userPaused = false;
+          autoRetryCount = 0;
+          cancelManagedRetry();
           pairStatus.textContent = 'Paired with the local MCP server.';
           activeConnections.push({ port: port, ws: socket });
           updateCompatState();
@@ -1499,7 +1522,8 @@
           // One immediate same-port retry covers fast same-port server
           // restarts; anything slower is picked up by the /health discovery
           // loop, so the old capped retry-with-backoff dance is gone.
-          pairStatus.textContent = managedDesktop ? 'Disconnected. Click Connect to reconnect.' : 'Disconnected. Restart the MCP server for a new code.';
+          pairStatus.textContent = managedDesktop ? 'Disconnected — reconnecting…' : 'Disconnected. Restart the MCP server for a new code.';
+          scheduleManagedRetry();
         };
 
         activeWs.onerror = function() {
@@ -1589,8 +1613,9 @@
         activeConnections = [];
         ws = null;
         wsConnected = false;
-        if (pairingSocket) pairingSocket.close();
         userPaused = true;
+        cancelManagedRetry();
+        if (pairingSocket) pairingSocket.close();
         pairStatus.textContent = managedDesktop ? 'Paused. Click Resume to reconnect.' : 'Disconnected. Restart the MCP server for a new code.';
       };
 
@@ -1598,6 +1623,8 @@
       window.__wsIsScanning = function() { return pairingSocket !== null; };
       window.__wsManualScan = function() {
         userPaused = false;
+        autoRetryCount = 0;
+        cancelManagedRetry();
         if (managedDesktop) {
           // No code to type: connect straight away.
           if (typeof pairForm.requestSubmit === 'function') pairForm.requestSubmit();
@@ -1606,6 +1633,7 @@
           pairInput.focus();
         }
       };
+      if (managedDesktop) setTimeout(managedConnectNow, 300);
     })();
 
     // ============================================================================

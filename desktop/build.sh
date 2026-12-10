@@ -72,7 +72,7 @@ const directory = process.argv[2];
 const client = new Client({ name: 'desktop-catalog', version: '1' });
 const transport = new StdioClientTransport({
   command: process.execPath, args: [resolve(directory, 'dist/local.js'), '--local-pairing'],
-  env: { FIGMA_ACCESS_TOKEN: '', FIGMA_PAIRING_IN_MCP: '0', FIGMA_WS_PORT: '49233' },
+  env: { FIGMA_ACCESS_TOKEN: '', FIGMA_PAIRING_IN_MCP: '0', FIGMA_WS_PORT: '49233', FIGMA_TOOLSETS: 'all' },
   stderr: 'pipe'
 });
 transport.stderr.resume();

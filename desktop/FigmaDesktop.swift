@@ -350,6 +350,9 @@ final class Desktop: ObservableObject {
                 "FIGMA_DESKTOP_PAIRING_KEY": pairing,
                 "FIGMA_DESKTOP_MANIFEST": installedPlugin.appendingPathComponent("manifest.json").path,
                 "FIGMA_MCP_HTTP_PORT": "9300",
+                // codex-client.mjs serves a fixed catalog and opens a session per call,
+                // so toolsets enabled mid-chat would not stick: list every tool.
+                "FIGMA_TOOLSETS": "all",
                 "FIGMA_MCP_HTTP_TOKEN": bearer,
                 "FIGMA_ACCESS_TOKEN": figmaToken
             ]

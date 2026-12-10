@@ -237,7 +237,7 @@ export class WebSocketConnector implements IFigmaConnector {
     const unlimited = typeof depth === "number" && depth <= 0;
     const sentDepth = (depth === undefined || depth === null) ? 10 : depth;
     const exportSvg = options?.exportSvg !== false;
-    return this.wsServer.sendCommand('DEEP_GET_COMPONENT', { nodeId, depth: sentDepth, exportSvg, exportImages: !!options?.exportImages }, unlimited || options?.exportImages ? 120000 : 30000);
+    return this.wsServer.sendCommand('DEEP_GET_COMPONENT', { nodeId, depth: sentDepth, exportSvg, exportImages: !!options?.exportImages }, unlimited || options?.exportImages ? 55000 : 30000); // MCP clients give up at 60s: fail with a message before that
   }
 
   async analyzeComponentSet(nodeId: string): Promise<any> {
@@ -395,7 +395,7 @@ export class WebSocketConnector implements IFigmaConnector {
     if (options?.format) params.format = options.format;
     if (options?.scale) params.scale = options.scale;
     if (options?.fullResolution) params.fullResolution = true;
-    return this.wsServer.sendCommand('CAPTURE_SCREENSHOT', params, 30000);
+    return this.wsServer.sendCommand('CAPTURE_SCREENSHOT', params, 30000, options?.fileKey);
   }
 
   async setInstanceProperties(nodeId: string, properties: any): Promise<any> {

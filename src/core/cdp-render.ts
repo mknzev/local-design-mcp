@@ -29,6 +29,9 @@ export interface DomElement {
 	/** Fonts Chrome used to draw this element's own text (platform names) */
 	renderedFonts?: string[];
 	style: {
+		/** Flex/grid container: computed main-axis gap in px. */
+		gap?: number;
+		flexDirection?: string;
 		color: string;
 		background: string;
 		backgroundImage?: string;
@@ -95,6 +98,18 @@ export const PROBE_SCRIPT = `(() => {
     }
     return parts.join(' > ') || el.tagName.toLowerCase();
   };
+  // Chrome reports CSS Color 4 values as written (oklch(), lab(), color(display-p3 …)).
+  // The diagnosis compares sRGB, so let Chrome itself convert them: paint one pixel and read it back.
+  const cv = document.createElement('canvas'); cv.width = cv.height = 1;
+  const cx = cv.getContext('2d', { willReadFrequently: true });
+  const toSrgb = (c) => {
+    try {
+      cx.clearRect(0, 0, 1, 1); cx.fillStyle = '#000'; cx.fillStyle = c; cx.fillRect(0, 0, 1, 1);
+      const d = cx.getImageData(0, 0, 1, 1).data;
+      return d[3] === 255 ? 'rgb(' + d[0] + ', ' + d[1] + ', ' + d[2] + ')' : 'rgba(' + d[0] + ', ' + d[1] + ', ' + d[2] + ', ' + Math.round(d[3] / 255 * 1000) / 1000 + ')';
+    } catch (e) { return c; }
+  };
+  const srgb = (v) => typeof v === 'string' ? v.replace(/\\b(?:oklch|oklab|lab|lch|hwb|color)\\((?:[^()]|\\([^()]*\\))*\\)/g, toSrgb) : v;
   const skip = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'TITLE', 'NOSCRIPT', 'BR', 'HEAD']);
   for (const el of document.body ? document.body.querySelectorAll('*') : []) {
     if (out.length >= 2500) break;
@@ -109,13 +124,13 @@ export const PROBE_SCRIPT = `(() => {
     const all = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 160);
     let depth = 0; for (let e = el; e && e !== document.body; e = e.parentElement) depth++;
     const rec = { i: out.length, selector: sel(el), tag: el.tagName.toLowerCase(), x: r.x, y: r.y, w: r.width, h: r.height, depth,
-      style: { color: cs.color, background: cs.backgroundColor, fontFamily: cs.fontFamily, fontSize: cs.fontSize, fontWeight: cs.fontWeight,
+      style: { color: srgb(cs.color), background: srgb(cs.backgroundColor), fontFamily: cs.fontFamily, fontSize: cs.fontSize, fontWeight: cs.fontWeight,
         lineHeight: cs.lineHeight, letterSpacing: cs.letterSpacing, borderRadius: cs.borderTopLeftRadius, opacity: cs.opacity } };
     if (all) rec.allText = all;
-    if (cs.backgroundImage !== 'none') rec.style.backgroundImage = cs.backgroundImage.slice(0, 200);
-    if (cs.boxShadow !== 'none') rec.style.boxShadow = cs.boxShadow.slice(0, 200);
-    if (parseFloat(cs.borderTopWidth) > 0 && cs.borderTopStyle !== 'none') rec.style.border = cs.borderTopWidth + ' ' + cs.borderTopStyle + ' ' + cs.borderTopColor;
-    if (parseFloat(cs.outlineWidth) > 0 && cs.outlineStyle !== 'none') rec.style.outline = cs.outlineWidth + ' ' + cs.outlineStyle + ' ' + cs.outlineColor;
+    if (cs.backgroundImage !== 'none') rec.style.backgroundImage = srgb(cs.backgroundImage).slice(0, 200);
+    if (cs.boxShadow !== 'none') rec.style.boxShadow = srgb(cs.boxShadow).slice(0, 200);
+    if (parseFloat(cs.borderTopWidth) > 0 && cs.borderTopStyle !== 'none') rec.style.border = cs.borderTopWidth + ' ' + cs.borderTopStyle + ' ' + srgb(cs.borderTopColor);
+    if (parseFloat(cs.outlineWidth) > 0 && cs.outlineStyle !== 'none') rec.style.outline = cs.outlineWidth + ' ' + cs.outlineStyle + ' ' + srgb(cs.outlineColor);
     const bf = cs.backdropFilter || cs.webkitBackdropFilter; if (bf && bf !== 'none') rec.style.backdropFilter = bf;
     if (cs.filter !== 'none') rec.style.filter = cs.filter;
     if (cs.transform && cs.transform !== 'none') { const m = /matrix\\(([^)]+)\\)/.exec(cs.transform); if (m) { const [a, b] = m[1].split(',').map(Number); const deg = Math.round(Math.atan2(b, a) * 1800 / Math.PI) / 10; if (deg) rec.style.rotation = deg; } }
@@ -123,6 +138,12 @@ export const PROBE_SCRIPT = `(() => {
     if (cs.textDecorationLine !== 'none') rec.style.textDecoration = cs.textDecorationLine;
     if (text) rec.style.textAlign = cs.textAlign;
     if (cs.overflow !== 'visible') rec.style.overflow = cs.overflow;
+    if (/flex|grid/.test(cs.display)) {
+      const row = cs.display.includes('grid') ? false : !cs.flexDirection.startsWith('column');
+      const g = parseFloat(row ? cs.columnGap : cs.rowGap);
+      if (!isNaN(g)) rec.style.gap = g;
+      rec.style.flexDirection = row ? 'row' : 'column';
+    }
     if (cs.display.startsWith('inline') && cs.display !== 'inline-block' && cs.display !== 'inline-flex' && cs.display !== 'inline-grid') rec.style.inline = true;
     if (cs.mixBlendMode !== 'normal') rec.style.mixBlendMode = cs.mixBlendMode;
     for (const pseudo of ['::before', '::after']) { const ps = getComputedStyle(el, pseudo); if (ps.content !== 'none' && ps.mixBlendMode !== 'normal') rec.style.mixBlendMode = ps.mixBlendMode + ' (' + pseudo + ')'; }
@@ -149,9 +170,9 @@ export const PROBE_SCRIPT = `(() => {
     for (let t = top; t && t !== document.body; t = t.parentElement) if (index.has(t) && !t.contains(el)) { rec.coveredBy = index.get(t); break; }
   }
   const bs = getComputedStyle(document.body || document.documentElement);
-  let bg = bs.backgroundColor;
-  if (/rgba\\(0, 0, 0, 0\\)|transparent/.test(bg)) bg = getComputedStyle(document.documentElement).backgroundColor;
-  const body = { color: bs.color, background: bg, fontFamily: bs.fontFamily, fontSize: bs.fontSize, fontWeight: bs.fontWeight,
+  let bg = srgb(bs.backgroundColor);
+  if (/rgba\\(0, 0, 0, 0\\)|transparent/.test(bg)) bg = srgb(getComputedStyle(document.documentElement).backgroundColor);
+  const body = { color: srgb(bs.color), background: bg, fontFamily: bs.fontFamily, fontSize: bs.fontSize, fontWeight: bs.fontWeight,
     lineHeight: bs.lineHeight, letterSpacing: bs.letterSpacing, borderRadius: '0px', opacity: bs.opacity };
   const bi = bs.backgroundImage !== 'none' ? bs.backgroundImage : getComputedStyle(document.documentElement).backgroundImage;
   if (bi && bi !== 'none') body.backgroundImage = bi.slice(0, 200);

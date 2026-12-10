@@ -269,7 +269,17 @@ export function pairIssues(p: PairInfo, layers: DiagLayer[], opts: { geometry: b
 			// A padded box around text (chip, button): the padding explains the size
 			if (GL && el.textBox && Math.abs(el.w - geo.w) >= 1.5) {
 				const padX = el.textBox.x - el.x, want = GL.padding[3];
-				if (Math.abs(padX - want) >= 1.5) issues.push(`padding-left/right on ${sel}: ${r1(padX)}px → ${want}px (Figma auto layout padding ${GL.padding.join(" ")}).`);
+				// Only a box that hugs its text is sized by its padding. A stretched (fill) or
+				// centred box insets its text by more than the declared padding — there the
+				// width is the cause, and the size/gap checks report it.
+				const textChild = layers.find((l) => l.parent === geo.id && l.props?.text);
+				const figmaInset = textChild ? textChild.x - geo.x : want;
+				if (Math.abs(figmaInset - want) < 1.5 && Math.abs(padX - want) >= 1.5) issues.push(`padding-left/right on ${sel}: ${r1(padX)}px → ${want}px (Figma auto layout padding ${GL.padding.join(" ")}).`);
+			}
+			// Flex/grid gap read straight from the page's computed style
+			if (GL && (GL.mode === "horizontal" || GL.mode === "vertical") && S.gap !== undefined && !GL.wrap) {
+				const sameAxis = (GL.mode === "horizontal") === (S.flexDirection === "row");
+				if (sameAxis && Math.abs(S.gap - GL.gap) >= 1) issues.push(`gap on ${sel}: ${r1(S.gap)}px → ${GL.gap}px (Figma ${GL.mode} auto layout spacing).`);
 			}
 			const textSized = !!el.allText && (opts.fontsBroken || (!!GL && Math.abs(el.w - geo.w) <= Math.max(3, geo.w * 0.05) && Math.abs(el.h - geo.h) <= 1.5));
 			const paddingExplains = issues.some((i) => i.startsWith("padding"));
@@ -454,7 +464,16 @@ export function auditPairs(layersIn: DiagLayer[], elements: DomElement[]): Audit
 	const scored: Array<{ layer: DiagLayer; e: DomElement; s: number }> = [];
 	for (const layer of layers) {
 		if (layer.w < 1 || layer.h < 1) continue;
-		for (const e of elements) { const sc = matchScore(layer, e, figmaTexts); if (sc > 0.3) scored.push({ layer, e, s: sc }); }
+		for (const e of elements) {
+			let sc = matchScore(layer, e, figmaTexts);
+			// The frame itself: <body> and the page's own wrapper (.card filling the viewport) cover the same box.
+			// Prefer the element that paints it (background, radius, shadow), then any real element over <body>.
+			if (layer.depth === 0 && e.i !== -1 && sc > 0.3) {
+				const painted = !!parseCss(e.style?.background)?.[3] || (px(e.style?.borderRadius) ?? 0) > 0 || !!e.style?.boxShadow;
+				sc += painted ? 0.1 : 0.01; // a few px of height (fallback font) must not hand the frame back to <body>
+			}
+			if (sc > 0.3) scored.push({ layer, e, s: sc });
+		}
 	}
 	scored.sort((a, b) => b.s - a.s);
 	const chosen = new Map<string, { e: DomElement; s: number }>();

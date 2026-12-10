@@ -465,15 +465,18 @@ const walk = (n, d, parent) => {
   if ('children' in n) for (const c of n.children) walk(c, d + 1, n.id);
 };
 if ('children' in root) for (const c of root.children) walk(c, 1, root.id);
-return { width: root.width, height: root.height, layers: out };`;
+const rr = root.absoluteRenderBounds;
+// Effects (shadows, blurs) make the export larger than the frame: remember by how much.
+const bleed = rr && rb ? { left: Math.max(0, rb.x - rr.x), top: Math.max(0, rb.y - rr.y), right: Math.max(0, rr.x + rr.width - rb.x - rb.width), bottom: Math.max(0, rr.y + rr.height - rb.y - rb.height) } : null;
+return { width: root.width, height: root.height, bleed, layers: out };`;
 
 /** Frame-by-frame comparison of the page's animations with the Figma Motion timeline. */
-export async function compareMotion(connector: any, nodeId: string, layers: Layer[], frames: Array<{ t: number; image: Rgba; animations: number }>, rest: Rgba, scale: number, dir: string, pageRest?: Rgba, pageAnims: PageAnim[] = []) {
+export async function compareMotion(connector: any, nodeId: string, layers: Layer[], frames: Array<{ t: number; image: Rgba; animations: number }>, rest: Rgba, scale: number, dir: string, pageRest?: Rgba, pageAnims: PageAnim[] = [], fileKey?: string) {
 	const videoScale = [0.5, 0.75, 1, 1.5, 2, 3, 4].includes(scale) ? scale : 1;
-	const exp = await connector.executeCodeViaUI(motionScript({ nodeId, format: "GIF", fps: 30, scale: videoScale, loopCount: 0 }, EXPORT_ANIMATION_BODY), 180000);
+	const exp = await connector.executeCodeViaUI(motionScript({ nodeId, format: "GIF", fps: 30, scale: videoScale, loopCount: 0 }, EXPORT_ANIMATION_BODY), 180000, fileKey);
 	if (!exp?.success) throw new Error(`Could not export the Figma animation: ${exp?.error || "unknown error"}. The frame needs Motion animations (figma_apply_animation).`);
 	const gif = decodeGif(Buffer.from(exp.result.base64, "base64"));
-	const anim = await connector.executeCodeViaUI(motionScript({ nodeId, includeDescendants: true, limit: 500 }, GET_ANIMATIONS_BODY), 30000);
+	const anim = await connector.executeCodeViaUI(motionScript({ nodeId, includeDescendants: true, limit: 500 }, GET_ANIMATIONS_BODY), 30000, fileKey);
 	const animNodes: AnimNode[] = anim?.success ? [anim.result.node, ...(anim.result.descendants || [])].filter((n: AnimNode) => n.animationStyles?.length || n.keyframeTracks?.length) : [];
 	const shortEasing = (e: any) => !e ? "" : e.bezier ? easingCss(e) : e.bounce !== undefined || /SPRING|GENTLE|QUICK|BOUNCY|SLOW/.test(e.type || "") ? `${(e.type || "spring").toLowerCase()} spring${e.bounce !== undefined ? ` (bounce ${e.bounce})` : ""}` : easingCss(e);
 	const starts = (n: AnimNode) => Math.min(...n.animationStyles.map((s) => (s.timelineOffset ?? 0) + (s.props?.delay ?? 0)), ...n.keyframeTracks.map((t) => Math.min(...t.keyframes.map((k) => k.time))));
@@ -591,11 +594,26 @@ export async function compareMotion(connector: any, nodeId: string, layers: Laye
 	return { gifNoise: +noise.toFixed(1), frames: out, todo, sheet: "motion.png", animatedLayers: animNodes.map((n) => ({ name: n.name, animation: describe(n) })) };
 }
 
+/**
+ * Figma exports a frame together with its effects (a drop shadow adds its blur
+ * on every side), while the page is rendered at exactly the frame size. Cut the
+ * export back to the frame's own box so both images start at the same pixel.
+ */
+export function cropToFrame(img: Rgba, bleed: { left: number; top: number } | null | undefined, width: number, height: number, scale: number): Rgba {
+	const w = Math.round(width * scale), h = Math.round(height * scale);
+	const x0 = Math.round((bleed?.left ?? 0) * scale), y0 = Math.round((bleed?.top ?? 0) * scale);
+	if (img.width === w && img.height === h) return img;
+	if (x0 + w > img.width || y0 + h > img.height) return img;
+	const data = new Uint8Array(w * h * 4);
+	for (let y = 0; y < h; y++) data.set(img.data.subarray(((y0 + y) * img.width + x0) * 4, ((y0 + y) * img.width + x0 + w) * 4), y * w * 4);
+	return { width: w, height: h, data };
+}
+
 export function registerCompareRenderTool(server: McpServer, getDesktopConnector: () => Promise<any>): void {
 	server.registerTool(
 		"figma_compare_render",
 		{
-			description: "Compare an implementation (local HTML file or URL) against its Figma frame and get concrete fixes — use it after building UI from a design and repeat until `todo` is empty. Renders the page in headless Chrome at exactly the frame size (viewport = frame width × height), exports the frame from Figma, diffs the pixels, and also reads the page itself: every element's box and computed styles and the font Chrome actually used. Each Figma layer is paired with the element that renders it and checked property by property (text, font family really rendered, font-size/weight/line-height/letter-spacing, colour, background, gradient direction, border-radius, box-shadow, opacity, padding, size, position); cascades are collapsed (children that moved with their parent, auto-layout gap drift, missing siblings). Returns `todo` — ordered instructions naming the Figma layer, the CSS selector and the target value, e.g. \"font-size on `p.amount`: 28px → 32px\", \"Gap: … the page's gap is about 18px; set it to 10px\", \"Missing: Figma «Row · Salary» … add it\" — plus meanDiff, hotspots (kind, Figma layer, element, issues; minor ones are antialiasing), and figma.png / render.png / diff.png / side.png in outDir (side.png attached). Local Mode only; needs Chrome, Chromium, Edge or Brave (or FIGMA_COMPARE_CHROME). Requires the Desktop Bridge plugin.",
+			description: "Compare an implementation (local HTML file or URL) against its Figma frame and get concrete fixes — use it after building UI from a design and repeat until `todo` is empty. Renders the page in headless Chrome at exactly the frame size (viewport = frame width × height), exports the frame from Figma, diffs the pixels, and also reads the page itself: every element's box and computed styles and the font Chrome actually used. Each Figma layer is paired with the element that renders it and checked property by property (text, font family really rendered, font-size/weight/line-height/letter-spacing, colour, background, gradient direction, border-radius, box-shadow, opacity, padding, size, position); cascades are collapsed (children that moved with their parent, auto-layout gap drift, missing siblings). Returns `todo` — ordered instructions naming the Figma layer, the CSS selector and the target value, e.g. \"font-size on `p.amount`: 28px → 32px\", \"Gap: … the page's gap is about 18px; set it to 10px\", \"Missing: Figma «Row · Salary» … add it\" — plus meanDiff and the paths of figma.png / render.png / diff.png / side.png. The default answer is compact (a few hundred tokens); detail: 'full' adds per-hotspot evidence and attaches side.png. Local Mode only; needs Chrome, Chromium, Edge or Brave (or FIGMA_COMPARE_CHROME). Requires the Desktop Bridge plugin.",
 			inputSchema: z.object({
 			nodeId: z.string().describe("Figma frame/node to compare against, e.g. '68:7199'."),
 			url: z.string().describe("The implementation: http(s) URL, file:// URL, or a local file path (e.g. ~/project/index.html). Query strings and hashes work for all of them (e.g. '~/site/index.html?state=open')."),
@@ -603,24 +621,27 @@ export function registerCompareRenderTool(server: McpServer, getDesktopConnector
 			waitMs: z.number().min(0).max(20000).optional().default(500).describe("Extra wait after the page's load event and fonts are ready, for animations or late scripts (default 500)."),
 			threshold: z.number().min(1).max(255).optional().default(24).describe("Per-pixel difference (0–255 average of RGB) that counts as 'differs' and marks hotspot cells (default 24)."),
 			outDir: z.string().optional().describe("Where to write the images (default: a new folder in the system temp dir)."),
+			fileKey: z.string().optional().describe("Run against this connected file (see figma_list_open_files) instead of the active one. Use it when several files are connected."),
+			detail: z.enum(["todo", "full"]).optional().default("todo").describe('"todo" (default): verdict, the fix list, scores and image paths — a few hundred tokens. "full": also every hotspot with Figma values, the matched element and its issues, plus the side-by-side image inline. Use full only when a todo item is unclear.'),
+			image: z.boolean().optional().describe("Attach side.png (Figma | page | diff) to the result. Default: only with detail \"full\". The files are always written to outDir."),
 			atTime: z.union([z.number().min(0), z.array(z.number().min(0)).min(1).max(12)]).optional().describe("Animation check: moment(s) in seconds since load, e.g. [0, 0.2, 0.5, 1]. Figma's frame comes from its Motion timeline (exported as a GIF), the page is paused with every CSS/Web animation seeked to the same time. Returns a per-moment diff and which animated layers drift, with their Figma animation (preset, duration, delay, easing). JS-driven (requestAnimationFrame) animation cannot be seeked."),
 			}),
 		},
-		async ({ nodeId, url, scale = 1, waitMs = 500, threshold = 24, outDir, atTime }) => {
+		async ({ nodeId, url, scale = 1, waitMs = 500, threshold = 24, outDir, atTime, fileKey, detail = "todo", image }) => {
 			try {
 				const chrome = findChrome();
 				if (!chrome) throw new Error("No Chrome, Chromium, Edge or Brave found. Install one, or set FIGMA_COMPARE_CHROME to the browser binary.");
 				const pageUrl = toPageUrl(url);
 				const connector = await getDesktopConnector();
 
-				const layersRes = await connector.executeCodeViaUI(LAYERS_SCRIPT(nodeId), 15000);
+				const layersRes = await connector.executeCodeViaUI(LAYERS_SCRIPT(nodeId), 15000, fileKey);
 				if (layersRes && layersRes.success === false) throw new Error(layersRes.error || "Could not read the frame's layers");
 				const info = layersRes?.result ?? layersRes;
 				const width = Math.round(info.width), height = Math.round(info.height);
 
-				const shot = await connector.captureScreenshot(nodeId, { format: "PNG", scale, fullResolution: true });
+				const shot = await connector.captureScreenshot(nodeId, { format: "PNG", scale, fullResolution: true, fileKey });
 				if (!shot?.success || !shot.image?.base64) throw new Error(shot?.error || "Figma export failed");
-				const ref = decodePng(Buffer.from(shot.image.base64, "base64"));
+				const ref = cropToFrame(decodePng(Buffer.from(shot.image.base64, "base64")), info.bleed, width, height, scale);
 
 				const dir = path.resolve(outDir ? outDir.replace(/^~(?=\/)/, os.homedir()) : path.join(os.tmpdir(), "figma-compare", `${nodeId.replace(/[^\w]+/g, "_")}-${Date.now()}`));
 				fs.mkdirSync(dir, { recursive: true });
@@ -649,12 +670,39 @@ export function registerCompareRenderTool(server: McpServer, getDesktopConnector
 				const sidePng = encodePng(side);
 				fs.writeFileSync(path.join(dir, "side.png"), sidePng);
 
-				const motion = times && page.frames ? await compareMotion(connector, nodeId, info.layers, page.frames, ref, scale, dir, got, page.animations) : undefined;
+				const motion = times && page.frames ? await compareMotion(connector, nodeId, info.layers, page.frames, ref, scale, dir, got, page.animations, fileKey) : undefined;
 				const { diff: _diff, diffAt: _diffAt, hotspots, ...report } = res;
 				const real = hotspots.filter((h) => !h.minor).slice(0, 12);
 				const actionable = todo.filter((t) => !t.startsWith("Text width"));
 				const verdict = !actionable.length ? (todo.length ? "matches (only a font-version note)" : res.meanDiff < 3 ? "matches" : "matches except antialiasing (minor hotspots only)")
 					: res.meanDiff < 8 ? "close — apply the todo list" : "differs noticeably — apply the todo list, top first";
+				const attach = image ?? detail === "full";
+				const imageBlock = attach ? [{ type: "image" as const, data: sidePng.toString("base64"), mimeType: "image/png" }] : [];
+				if (detail !== "full") {
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: JSON.stringify({
+									verdict,
+									todo,
+									...(motion ? { motion: { todo: motion.todo, frames: motion.frames.map((f: any) => ({ t: f.t, meanDiff: f.meanDiff })), sheet: path.join(dir, motion.sheet) } } : {}),
+									meanDiff: report.meanDiff,
+									differingPixelsPct: report.differingPixelsPct,
+									size: `${width}x${height}@${scale}x`,
+									images: { side: path.join(dir, "side.png"), figma: path.join(dir, "figma.png"), render: path.join(dir, "render.png"), diff: path.join(dir, "diff.png") },
+									how_to_read: "Apply `todo` top first ([Figma layer] property on `selector`: current → target), then re-run. Fonts: first means nothing else can match until the font loads. Empty todo = done. Re-run with detail: \"full\" for per-hotspot evidence if an item is unclear; images are on disk — hand their paths to a subagent rather than pasting them.",
+								}),
+							},
+							...imageBlock,
+						],
+					};
+				}
+				// Full detail: drop advice that only repeats issues
+				const slim = (h: any) => {
+					const { advice, ...rest } = h;
+					return advice && Array.isArray(h.issues) && h.issues.length && advice === h.issues.join(" ") ? rest : h;
+				};
 				return {
 					content: [
 						{
@@ -664,14 +712,14 @@ export function registerCompareRenderTool(server: McpServer, getDesktopConnector
 								todo,
 								...(motion ? { motion } : {}),
 								...report,
-								hotspots: [...real, ...hotspots.filter((h) => h.minor).slice(0, 4)],
+								hotspots: [...real, ...hotspots.filter((h) => h.minor).slice(0, 4)].map(slim),
 								pageElements: page.elements.length,
 								outDir: dir,
 								files: ["figma.png", "render.png", "diff.png", "side.png"],
 								how_to_read: "Start with `todo`: concrete fixes, most important first, each naming the Figma layer [in brackets] and the CSS property to change with the target value. Then re-run this tool. Each hotspot has: kind (shift = right element, wrong place; color = average colour differs; detail = same colour, different edges), the Figma layer and its design values (`figma`), the page element that renders it (`element`: selector, box, the font Chrome actually used), and `issues`. Hotspots with minor: true are text antialiasing only — ignore them. If `todo` starts with Fonts:, fix fonts first; nothing else will match until the right font renders.",
 							}),
 						},
-						{ type: "image" as const, data: sidePng.toString("base64"), mimeType: "image/png" },
+						...imageBlock,
 					],
 				};
 			} catch (error) {
