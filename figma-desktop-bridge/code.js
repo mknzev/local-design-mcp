@@ -2082,6 +2082,33 @@ figma.ui.onmessage = async (msg) => {
       // after ~10 s. Stop exporting after the first network failure and cap the
       // total time, so the tree still comes back before the client times out.
       var SVG_TIME_BUDGET_MS = 15000, svgStarted = Date.now(), svgAborted = null;
+      // The same icon usually appears many times (one per list row). Instances of one
+      // component at one size with the same colours render the same SVG: export it once
+      // and point the others at it with svgRef.
+      var svgByKey = {}, svgDeduped = 0, svgBuilt = 0;
+      async function svgKey(n) {
+        if (n.type !== 'INSTANCE') return null;
+        try {
+          var mc = await n.getMainComponentAsync();
+          if (!mc) return null;
+          var colours = [];
+          var collect = function (x) {
+            try {
+              ['fills', 'strokes'].forEach(function (k) {
+                var ps = x[k];
+                if (Array.isArray(ps)) ps.forEach(function (p) {
+                  if (p && p.visible !== false && p.color) colours.push(k[0] + p.color.r.toFixed(3) + p.color.g.toFixed(3) + p.color.b.toFixed(3) + (p.opacity == null ? 1 : p.opacity).toFixed(2));
+                });
+              });
+              if (typeof x.strokeWeight === 'number') colours.push('w' + x.strokeWeight);
+              if (x.visible === false) colours.push('h');
+            } catch (e) {}
+            if (x.children) for (var ci2 = 0; ci2 < x.children.length; ci2++) collect(x.children[ci2]);
+          };
+          collect(n);
+          return mc.id + '|' + round2(n.width) + 'x' + round2(n.height) + '|' + colours.join(',');
+        } catch (e) { return null; }
+      }
       var VECTOR_TYPES = { VECTOR: 1, BOOLEAN_OPERATION: 1, STAR: 1, POLYGON: 1, LINE: 1 };
       // Icon fonts (SF Symbols etc.) live in the Unicode private-use areas. The
       // font is not on the web, so such text is exported as vector art too.
@@ -2104,6 +2131,94 @@ figma.ui.onmessage = async (msg) => {
           return true;
         }
         return false;
+      }
+
+      // SVG straight from vector geometry. exportAsync waits for Figma's renderer and in a
+      // big file can take seconds per icon; icons made of plain vectors with solid paints
+      // (most UI icon sets) are rebuilt here from vectorPaths in a few milliseconds.
+      // Returns null for anything else, which then goes through exportAsync.
+      function svgFromGeometry(root) {
+        if (isGlyphText(root)) return null;
+        var parts = [];
+        var hexOf = function (c) {
+          return '#' + [c.r, c.g, c.b].map(function (v) { var h = Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16); return h.length < 2 ? '0' + h : h; }).join('');
+        };
+        var solid = function (paints) {
+          if (!Array.isArray(paints)) return paints === figma.mixed ? false : null;
+          var vis = paints.filter(function (p) { return p && p.visible !== false; });
+          if (!vis.length) return null;
+          if (vis.length > 1 || vis[0].type !== 'SOLID' || (vis[0].blendMode && vis[0].blendMode !== 'NORMAL')) return false;
+          return { color: hexOf(vis[0].color), opacity: vis[0].opacity == null ? 1 : vis[0].opacity };
+        };
+        var mul = function (a, b) { // 2x3 affine matrices [[a c e],[b d f]]
+          return [
+            [a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1], a[0][0] * b[0][2] + a[0][1] * b[1][2] + a[0][2]],
+            [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1], a[1][0] * b[0][2] + a[1][1] * b[1][2] + a[1][2]]
+          ];
+        };
+        var r4 = function (v) { return Math.round(v * 10000) / 10000; };
+        var ok = true;
+        // m: the node's matrix in root coordinates; space: the coordinate space its
+        // relativeTransform is in. Groups have none of their own: their children are
+        // positioned in the group's parent space.
+        var visit = function (n, m, space) {
+          if (!ok || !n.visible) return;
+          if (n !== root) {
+            if (n.effects && n.effects.length && n.effects.some(function (e) { return e.visible !== false; })) { ok = false; return; }
+            if (n.blendMode && n.blendMode !== 'PASS_THROUGH' && n.blendMode !== 'NORMAL') { ok = false; return; }
+            if (n.isMask) { ok = false; return; }
+          }
+          if (n.type === 'VECTOR') {
+            var fill = solid(n.fills), stroke = solid(n.strokes);
+            if (fill === false || stroke === false) { ok = false; return; }
+            if (stroke && (n.strokeAlign !== 'CENTER' || typeof n.strokeWeight !== 'number')) { ok = false; return; }
+            var paths = n.vectorPaths;
+            if (!paths || !paths.length) return;
+            var tm = 'matrix(' + [m[0][0], m[1][0], m[0][1], m[1][1], m[0][2], m[1][2]].map(r4).join(' ') + ')';
+            var op = typeof n.opacity === 'number' && n.opacity < 1 ? ' opacity="' + r4(n.opacity) + '"' : '';
+            for (var pi = 0; pi < paths.length; pi++) {
+              var closed = paths[pi].windingRule !== 'NONE';
+              // Float noise (13.333333015441895) to 3 decimals: same picture, a third of the bytes
+              var d = paths[pi].data.replace(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi, function (v) { return String(Math.round(parseFloat(v) * 1000) / 1000); });
+              var attrs = ' d="' + d + '"';
+              if (paths[pi].windingRule === 'EVENODD') attrs += ' fill-rule="evenodd"';
+              attrs += fill && closed ? ' fill="' + fill.color + '"' + (fill.opacity < 1 ? ' fill-opacity="' + r4(fill.opacity) + '"' : '') : ' fill="none"';
+              if (stroke) {
+                attrs += ' stroke="' + stroke.color + '" stroke-width="' + r4(n.strokeWeight) + '"';
+                if (stroke.opacity < 1) attrs += ' stroke-opacity="' + r4(stroke.opacity) + '"';
+                if (n.strokeCap === 'ROUND') attrs += ' stroke-linecap="round"';
+                else if (n.strokeCap === 'SQUARE') attrs += ' stroke-linecap="square"';
+                else if (n.strokeCap && n.strokeCap !== 'NONE') { ok = false; return; }
+                if (n.strokeJoin === 'ROUND') attrs += ' stroke-linejoin="round"';
+                else if (n.strokeJoin === 'BEVEL') attrs += ' stroke-linejoin="bevel"';
+                if (n.dashPattern && n.dashPattern.length) attrs += ' stroke-dasharray="' + n.dashPattern.join(' ') + '"';
+              }
+              parts.push('<path' + attrs + ' transform="' + tm + '"' + op + '/>');
+            }
+            return;
+          }
+          if (n === root || n.type === 'GROUP' || n.type === 'FRAME' || n.type === 'INSTANCE' || n.type === 'COMPONENT') {
+            if (n !== root) {
+              var bg = solid(n.fills), bd = solid(n.strokes);
+              if (bg || bd || bg === false || bd === false || (typeof n.opacity === 'number' && n.opacity < 1)) { ok = false; return; }
+            }
+            var base = n.type === 'GROUP' && n !== root ? space : m;
+            for (var ci3 = 0; ci3 < n.children.length; ci3++) {
+              var c = n.children[ci3];
+              visit(c, mul(base, c.relativeTransform), base);
+            }
+            return;
+          }
+          ok = false; // booleans, lines, shapes, text: let Figma export them
+        };
+        if (root.type === 'GROUP') return null; // its children live in the parent's space
+        if (root.type !== 'VECTOR' && (solid(root.fills) !== null || solid(root.strokes) !== null)) return null; // a box behind the art
+        var identity = [[1, 0, 0], [0, 1, 0]];
+        try { visit(root, identity, identity); } catch (e) { return null; }
+        if (!ok || !parts.length) return null;
+        var w = r4(root.width), h = r4(root.height);
+        return '<svg width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '" fill="none"' +
+          (root.clipsContent ? '' : ' overflow="visible"') + ' xmlns="http://www.w3.org/2000/svg">\n' + parts.join('\n') + '\n</svg>\n';
       }
 
       // Recursive tree walker
@@ -2130,18 +2245,36 @@ figma.ui.onmessage = async (msg) => {
 
         // Vector art -> SVG markup (children are not walked: they hold no path data)
         if (exportSvg && !svgAborted && Date.now() - svgStarted > SVG_TIME_BUDGET_MS) svgAborted = 'time';
-        if (exportSvg && svgAborted && isVectorArt(n)) svgSkipped++;
-        if (exportSvg && !svgAborted && isVectorArt(n)) {
+        var vectorArt = exportSvg && isVectorArt(n);
+        var key = vectorArt && !svgAborted ? await svgKey(n) : null;
+        if (key && svgByKey[key]) {
+          nodeData.svgRef = svgByKey[key];
+          svgDeduped++;
+          if (n.children) nodeData.childCount = n.children.length;
+          return nodeData;
+        }
+        if (vectorArt && svgAborted) {
+          svgSkipped++;
+          nodeData.svgMissing = true;
+          if (n.children) nodeData.childCount = n.children.length;
+          return nodeData;
+        }
+        if (vectorArt && !svgAborted) {
           if (svgCount < SVG_LIMIT) {
             try {
-              var svgText = await n.exportAsync({ format: 'SVG_STRING' });
+              var svgText = svgFromGeometry(n);
+              var builtFromGeometry = !!svgText;
+              if (builtFromGeometry) svgBuilt++;
+              else svgText = await n.exportAsync({ format: 'SVG_STRING' });
               if (svgText.length <= SVG_MAX_BYTES) {
                 nodeData.svg = svgText;
                 svgCount++;
+                if (key) svgByKey[key] = n.id;
                 if (isGlyphText(n) || (n.children && n.children.some(isGlyphText))) nodeData.glyphIcon = true;
                 // The SVG covers the render bounds (effects included, empty box space excluded),
                 // which can differ from the node box. Tell the caller where to put it.
-                try {
+                // (An SVG built from geometry already uses the node box as its viewBox.)
+                if (!builtFromGeometry) try {
                   var rb = n.absoluteRenderBounds, bb = n.absoluteBoundingBox;
                   if (rb && bb && (Math.abs(rb.x - bb.x) > 0.01 || Math.abs(rb.y - bb.y) > 0.01)) {
                     nodeData.svgOffset = { x: round2(rb.x - bb.x), y: round2(rb.y - bb.y) };
@@ -2153,10 +2286,19 @@ figma.ui.onmessage = async (msg) => {
               nodeData._svgTooLarge = svgText.length;
             } catch (e) {
               nodeData._svgError = e && e.message ? e.message : String(e);
-              if (/connection|network|internet/i.test(nodeData._svgError)) svgAborted = 'network';
+              if (/connection|network|internet/i.test(nodeData._svgError)) {
+                svgAborted = 'network';
+                svgSkipped++;
+                nodeData.svgMissing = true;
+                if (n.children) nodeData.childCount = n.children.length;
+                return nodeData;
+              }
             }
           } else {
             svgSkipped++;
+            nodeData.svgMissing = true;
+            if (n.children) nodeData.childCount = n.children.length;
+            return nodeData;
           }
         }
 
@@ -2202,6 +2344,8 @@ figma.ui.onmessage = async (msg) => {
       }
       if (svgSkipped) result._svgSkipped = svgSkipped;
       if (svgAborted) result._svgAborted = svgAborted;
+      if (svgDeduped) result._svgDeduped = svgDeduped;
+      if (svgBuilt) result._svgFromGeometry = svgBuilt;
       result._maxDepthUsed = (maxDepth === Infinity) ? 'unlimited' : maxDepth;
 
       // figma.mixed is a Symbol; it cannot cross figma.ui.postMessage

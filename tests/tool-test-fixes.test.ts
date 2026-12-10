@@ -531,6 +531,88 @@ describe("deep extraction plugin: glyphs, svg offset, image bytes", () => {
 	});
 });
 
+describe("deep extraction plugin: repeated icons and failed exports", () => {
+	const at = (x: number, y: number) => [[1, 0, x], [0, 1, y]];
+	const vector = (id: string, colour = { r: 0, g: 0, b: 0 }) => ({ id, name: "Vector", type: "VECTOR", visible: true, width: 12, height: 12, absoluteTransform: at(0, 0), strokes: [{ type: "SOLID", color: colour, visible: true }], strokeWeight: 1 });
+	function icon(id: string, mainId: string, exportAsync: jest.Mock, colour?: any) {
+		const v: any = vector(id + ";v", colour);
+		const n: any = { id, name: "mail", type: "INSTANCE", visible: true, width: 12, height: 12, absoluteTransform: at(0, 0), children: [v], exportAsync,
+			getMainComponentAsync: async () => ({ id: mainId, name: "mail" }) };
+		v.parent = n;
+		return n;
+	}
+	async function run(children: any[]) {
+		const root: any = { id: "3:1", name: "List", type: "FRAME", visible: true, width: 300, height: 300, absoluteTransform: at(0, 0), children };
+		for (const c of children) c.parent = root;
+		const posted: any[] = [];
+		const figma = {
+			mixed: Symbol("mixed"), getNodeByIdAsync: async () => root,
+			variables: { getLocalVariablesAsync: async () => [], getLocalVariableCollectionsAsync: async () => [] },
+			ui: { postMessage: (m: any) => posted.push(m) },
+		};
+		await pluginHandler("DEEP_GET_COMPONENT")(figma, { type: "DEEP_GET_COMPONENT", requestId: "r", nodeId: "3:1", depth: 10 });
+		return posted[0].data;
+	}
+
+	it("exports one SVG per component, size and colours and points the copies at it", async () => {
+		const exp = jest.fn(async () => "<svg/>");
+		const red = { r: 1, g: 0, b: 0 };
+		const data = await run([icon("3:2", "c1", exp), icon("3:3", "c1", exp), icon("3:4", "c1", exp, red), icon("3:5", "c2", exp)]);
+		expect(exp).toHaveBeenCalledTimes(3);
+		expect(data.children[1]).toMatchObject({ svgRef: "3:2" });
+		expect(data.children[1].svg).toBeUndefined();
+		expect(data.children[2].svg).toBe("<svg/>"); // other colour, own export
+		expect(data._svgDeduped).toBe(1);
+	});
+
+	it("builds plain stroked icons from vector geometry without asking Figma to export", async () => {
+		const exp = jest.fn(async () => "<svg/>");
+		const n: any = icon("3:2", "c1", exp);
+		Object.assign(n.children[0], {
+			vectorPaths: [{ windingRule: "NONE", data: "M 0 0 L 0 3.0000001192092896 L 2 4" }],
+			relativeTransform: [[1, 0, 6], [0, 1, 3]], strokeAlign: "CENTER", strokeCap: "ROUND", strokeJoin: "ROUND", fills: [],
+		});
+		const data = await run([n]);
+		expect(exp).not.toHaveBeenCalled();
+		expect(data.children[0].svg).toContain('<path d="M 0 0 L 0 3 L 2 4" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" transform="matrix(1 0 0 1 6 3)"/>');
+		expect(data.children[0].svg).toContain('viewBox="0 0 12 12"');
+		expect(data.children[0].svgOffset).toBeUndefined();
+		expect(data._svgFromGeometry).toBe(1);
+	});
+
+	it("positions vectors inside a group in the group's parent space", async () => {
+		const exp = jest.fn(async () => "<svg/>");
+		const n: any = icon("3:2", "c1", exp);
+		const v = Object.assign(n.children[0], { vectorPaths: [{ windingRule: "NONE", data: "M 0 0 L 1 1" }], relativeTransform: [[1, 0, 4], [0, 1, 5]], strokeAlign: "CENTER", fills: [] });
+		const group: any = { id: "3:2;g", name: "g", type: "GROUP", visible: true, width: 8, height: 8, relativeTransform: [[1, 0, 2], [0, 1, 2]], children: [v], fills: [], strokes: [] };
+		n.children = [group];
+		const data = await run([n]);
+		expect(exp).not.toHaveBeenCalled();
+		expect(data.children[0].svg).toContain('transform="matrix(1 0 0 1 4 5)"');
+	});
+
+	it("leaves gradients and outside strokes to Figma's exporter", async () => {
+		const exp = jest.fn(async () => "<svg/>");
+		const n: any = icon("3:2", "c1", exp);
+		Object.assign(n.children[0], { vectorPaths: [{ windingRule: "NONZERO", data: "M 0 0 L 1 1 Z" }], relativeTransform: [[1, 0, 0], [0, 1, 0]], strokeAlign: "OUTSIDE", fills: [] });
+		const data = await run([n]);
+		expect(exp).toHaveBeenCalledTimes(1);
+		expect(data._svgFromGeometry).toBeUndefined();
+	});
+
+	it("stops after a network failure and marks the remaining icons without walking their vectors", async () => {
+		const fail = jest.fn(async () => { throw new Error("Unable to establish connection to Figma after 10 seconds"); });
+		const data = await run([icon("3:2", "c1", fail), icon("3:3", "c2", fail), icon("3:4", "c3", fail)]);
+		expect(fail).toHaveBeenCalledTimes(1);
+		expect(data._svgAborted).toBe("network");
+		expect(data.children[1]).toMatchObject({ svgMissing: true, childCount: 1 });
+		expect(data.children[1].children).toBeUndefined();
+		expect(data.children[0]).toMatchObject({ svgMissing: true });
+		expect(data.children[0].children).toBeUndefined();
+		expect(data._svgSkipped).toBe(3);
+	});
+});
+
 describe("figma_get_component_for_development_deep options", () => {
 	const tree = () => ({ id: "1:1", name: "Screen", type: "FRAME", visible: true, minWidth: null, _images: { h: "iVA=" },
 		children: [{ id: "1:2", name: "Photo", type: "RECTANGLE", fills: [{ type: "IMAGE", imageHash: "h", visible: true, blendMode: "NORMAL" }] }] });

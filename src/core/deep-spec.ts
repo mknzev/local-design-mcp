@@ -21,8 +21,18 @@ function tokenName(b: any): string | null {
 	return b && typeof b === "object" && typeof b.name === "string" ? b.name : null;
 }
 
+/** Token name → the value it resolves to in this tree ("a | b" when modes differ between layers). */
+export type TokenValues = Record<string, string>;
+
+function noteToken(tokens: TokenValues | undefined, name: string, value: string) {
+	if (!tokens) return;
+	const seen = tokens[name];
+	if (seen === undefined) tokens[name] = value;
+	else if (!seen.split(" | ").includes(value)) tokens[name] = seen + " | " + value;
+}
+
 /** "$token", "#rrggbb", "#rrggbb/0.5", "linear(#a@0 #b@1)", "image" — for the topmost visible paint. */
-export function paintSpec(paints: any, bound?: any): string | null {
+export function paintSpec(paints: any, bound?: any, tokens?: TokenValues): string | null {
 	if (!Array.isArray(paints)) return null;
 	const list = paints.filter((p) => p && p.visible !== false);
 	if (!list.length) return null;
@@ -31,6 +41,7 @@ export function paintSpec(paints: any, bound?: any): string | null {
 	let s: string;
 	if (p.type === "SOLID") {
 		s = tok ? "$" + tok : hex(p.color);
+		if (tok) noteToken(tokens, tok, hex(p.color) + ((p.color?.a ?? 1) < 1 ? "/" + num(p.color.a) : ""));
 		const alpha = (p.opacity ?? 1) * (p.color?.a ?? 1);
 		if (alpha < 1) s += "/" + num(alpha);
 	} else if (typeof p.type === "string" && p.type.startsWith("GRADIENT_")) {
@@ -56,7 +67,13 @@ const withToken = (v: any, bound: any) => {
 	return t ? `${num(v)}($${t})` : num(v);
 };
 
-const isArt = (n: Node) => !!(n.svg || n.svgFile);
+/** Icon / vector art: exported (svg, svgFile), shared with an identical icon (svgRef) or not exported (svgMissing). */
+const isArt = (n: Node) => !!(n.svg || n.svgFile || n.svgRef || n.svgMissing);
+
+export interface SpecOptions {
+	/** Prefix every line with the layer id (#id), to target children in later calls. */
+	ids?: boolean;
+}
 
 function kindOf(n: Node): string {
 	if (n.type === "TEXT") return "T";
@@ -69,13 +86,13 @@ function kindOf(n: Node): string {
 	return "F";
 }
 
-export function nodeLine(n: Node, parentAuto: boolean): string {
+export function nodeLine(n: Node, parentAuto: boolean, tokens?: TokenValues, svgFiles?: Map<string, string>, opts: SpecOptions = {}): string {
 	const B = n.boundVariables || {};
 	const kind = kindOf(n);
 	// A text layer named after its content does not need the name twice
 	const chars = typeof n.characters === "string" ? n.characters : "";
 	const nameRepeatsText = n.type === "TEXT" && chars && chars.startsWith(String(n.name ?? "").replace(/…$/, ""));
-	const out: string[] = [`${kind}${nameRepeatsText ? "" : ` "${n.name}"`} ${num(n.width)}x${num(n.height)}`];
+	const out: string[] = [`${opts.ids ? "#" + n.id + " " : ""}${kind}${nameRepeatsText ? "" : ` "${n.name}"`} ${num(n.width)}x${num(n.height)}`];
 
 	const abs = n.layoutPositioning === "ABSOLUTE";
 	if ((!parentAuto || abs) && n.x !== undefined) out.push(`@${num(n.x)},${num(n.y)}${abs ? " abs" : ""}`);
@@ -96,7 +113,7 @@ export function nodeLine(n: Node, parentAuto: boolean): string {
 	if (n.minWidth || n.maxWidth) out.push(`w[${n.minWidth ?? ""}..${n.maxWidth ?? ""}]`);
 
 	if (n.type !== "TEXT" && !isArt(n)) {
-		const bg = paintSpec(n.fills, B.fills);
+		const bg = paintSpec(n.fills, B.fills, tokens);
 		if (bg) out.push("bg " + bg);
 	}
 	if (!isArt(n) && n.type !== "VECTOR" && Array.isArray(n.strokes) && n.strokes.some((s: any) => s && s.visible !== false)) {
@@ -104,7 +121,7 @@ export function nodeLine(n: Node, parentAuto: boolean): string {
 			? ["top", "right", "bottom", "left"].map((k) => num(n.strokeWeights[k] ?? 0)).join(",")
 			: num(typeof n.strokeWeight === "number" ? n.strokeWeight : 1);
 		const align = n.strokeAlign && n.strokeAlign !== "INSIDE" ? " " + String(n.strokeAlign).toLowerCase() : "";
-		out.push(`border ${sw} ${paintSpec(n.strokes, B.strokes)}${align}${n.dashPattern?.length ? " dashed" : ""}`);
+		out.push(`border ${sw} ${paintSpec(n.strokes, B.strokes, tokens)}${align}${n.dashPattern?.length ? " dashed" : ""}`);
 	}
 	const corners = [n.topLeftRadius, n.topRightRadius, n.bottomRightRadius, n.bottomLeftRadius];
 	if (typeof n.cornerRadius === "number" && n.cornerRadius) out.push(`r${withToken(n.cornerRadius, B.topLeftRadius)}`);
@@ -121,7 +138,7 @@ export function nodeLine(n: Node, parentAuto: boolean): string {
 		const al = n.textAlignHorizontal && n.textAlignHorizontal !== "LEFT" ? " " + String(n.textAlignHorizontal).toLowerCase() : "";
 		const tc = n.textCase && n.textCase !== "ORIGINAL" ? " " + String(n.textCase).toLowerCase() : "";
 		const td = n.textDecoration && n.textDecoration !== "NONE" ? " " + String(n.textDecoration).toLowerCase() : "";
-		out.push(`${n.fontFamily ?? "?"} ${num(n.fontSize)}/${lh} ${n.fontWeight ?? n.fontStyle ?? ""}${ls}${al}${tc}${td} ${paintSpec(n.fills, B.fills) ?? ""}`.replace(/\s+/g, " ").trim());
+		out.push(`${n.fontFamily ?? "?"} ${num(n.fontSize)}/${lh} ${n.fontWeight ?? n.fontStyle ?? ""}${ls}${al}${tc}${td} ${paintSpec(n.fills, B.fills, tokens) ?? ""}`.replace(/\s+/g, " ").trim());
 		if (n.textTruncation === "ENDING") out.push(`ellipsis${n.maxLines ? "×" + n.maxLines : ""}`);
 		out.push(`«${chars.replace(/\n/g, "⏎")}»`);
 		if (Array.isArray(n.styledSegments) && n.styledSegments.length > 1) {
@@ -139,6 +156,8 @@ export function nodeLine(n: Node, parentAuto: boolean): string {
 	}
 	if (n.svgFile) out.push(`svg:${n.svgFile}`);
 	else if (n.svg) out.push("svg#" + n.id);
+	else if (n.svgRef) out.push(svgFiles?.has(n.svgRef) ? `svg:${svgFiles.get(n.svgRef)}` : "svg#" + n.svgRef);
+	else if (n.svgMissing) out.push(`svg?#${n.id}`);
 	if (n.glyphIcon) out.push("glyph");
 	if (n.visible === false) out.push("hidden");
 	return out.join(" ");
@@ -148,18 +167,26 @@ export function nodeLine(n: Node, parentAuto: boolean): string {
  * Indented one-line-per-layer spec. Exported icons are one line each (their vector
  * children carry no extra information); inline SVG markup is returned separately.
  */
-export function deepTreeToSpec(root: Node): { spec: string; svgs: Record<string, string> } {
+export function deepTreeToSpec(root: Node, opts: SpecOptions = {}): { spec: string; svgs: Record<string, string>; tokens: TokenValues } {
 	const lines: string[] = [];
 	const svgs: Record<string, string> = {};
+	const tokens: TokenValues = {};
+	// Icons shared via svgRef point at the file the first copy was saved to
+	const svgFiles = new Map<string, string>();
+	const index = (n: Node) => {
+		if (n.svgFile) svgFiles.set(n.id, n.svgFile);
+		for (const c of n.children || []) index(c);
+	};
+	index(root);
 	const walk = (n: Node, depth: number, parentAuto: boolean) => {
-		lines.push("  ".repeat(depth) + nodeLine(n, parentAuto));
+		lines.push("  ".repeat(depth) + nodeLine(n, parentAuto, tokens, svgFiles, opts));
 		if (n.svg && !n.svgFile) svgs[n.id] = n.svg;
 		if (isArt(n)) return;
 		const auto = !!n.layoutMode && n.layoutMode !== "NONE";
 		for (const c of n.children || []) walk(c, depth + 1, auto);
 	};
 	walk(root, 0, false);
-	return { spec: lines.join("\n"), svgs };
+	return { spec: lines.join("\n"), svgs, tokens };
 }
 
 export const SPEC_LEGEND =
@@ -167,5 +194,6 @@ export const SPEC_LEGEND =
 	"WxH = size. @x,y = position relative to the parent, given only outside auto layout (abs = absolutely positioned inside auto layout). " +
 	"row/col = flex direction; gapN; pN padding (one value = all sides, two = vertical,horizontal, four = T,R,B,L); main/cross = justify/align (between = space-between). " +
 	"w:fill / w:hug / h:… = sizing (no mark = fixed size). bg = background, border width colour, rN = radius, opN = opacity, fx[x y blur spread colour] = shadows, clip = overflow hidden. " +
-	"$name = design token (variable); a number before ($name) is its value. Text: family size/lineHeight weight colour «content» (⏎ = line break). " +
-	"`of X{prop=value}` = instance of component X. svg:path = icon saved to a file; svg#id = its markup in `svgs`.";
+	"$name = design token (variable); a number before ($name) is its value; `tokens` lists what each colour token resolves to here. Text: family size/lineHeight weight colour «content» (⏎ = line break). " +
+	"`of X{prop=value}` = instance of component X. svg:path = icon saved to a file; svg#id = its markup in `svgs` (identical icons share one); " +
+	"svg?#id = icon not exported in this call — fetch it alone with nodeId = that id. #id at a line start = layer id (ids: true).";

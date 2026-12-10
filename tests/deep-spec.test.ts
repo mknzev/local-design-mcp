@@ -18,6 +18,35 @@ const bubble = {
 };
 
 describe("deep spec", () => {
+	it("lists the value of every colour token it uses", () => {
+		const { tokens } = deepTreeToSpec(bubble);
+		expect(tokens).toEqual({ muted: "#f5f5f5", foreground: "#030303" });
+	});
+
+	it("records both values when a token resolves differently in two layers", () => {
+		const other = { ...bubble.children[0], id: "1:4", fills: [{ type: "SOLID", color: { r: 1, g: 1, b: 1 } }] };
+		const { tokens } = deepTreeToSpec({ ...bubble, children: [bubble.children[0], other] });
+		expect(tokens.foreground).toBe("#030303 | #ffffff");
+	});
+
+	it("points repeated icons at the first copy and marks unexported ones with their id", () => {
+		const first = { id: "9:1", name: "mail", type: "INSTANCE", width: 12, height: 12, svg: "<svg/>", mainComponent: { name: "mail" } };
+		const again = { id: "9:5", name: "mail", type: "INSTANCE", width: 12, height: 12, svgRef: "9:1", mainComponent: { name: "mail" } };
+		const missing = { id: "9:7", name: "bell", type: "INSTANCE", width: 16, height: 16, svgMissing: true, mainComponent: { name: "bell" }, children: [{ id: "9:8", type: "VECTOR", name: "Vector" }] };
+		const { spec, svgs } = deepTreeToSpec({ id: "9:0", name: "row", type: "FRAME", width: 100, height: 20, layoutMode: "HORIZONTAL", itemSpacing: 4, children: [first, again, missing] });
+		expect(Object.keys(svgs)).toEqual(["9:1"]);
+		const lines = spec.split("\n");
+		expect(lines[2]).toContain("svg#9:1");
+		expect(lines[3]).toContain("svg?#9:7");
+		expect(lines).toHaveLength(4); // the missing icon's vector child is not listed
+	});
+
+	it("prefixes lines with layer ids when asked", () => {
+		const { spec } = deepTreeToSpec(bubble, { ids: true });
+		expect(spec.split("\n")[0].startsWith('#1:2 F "box"')).toBe(true);
+		expect(spec.split("\n")[1].trim().startsWith("#1:3 T")).toBe(true);
+	});
+
 	it("writes one dense line per layer with tokens, layout and text", () => {
 		const { spec } = deepTreeToSpec(bubble);
 		expect(spec).toBe(

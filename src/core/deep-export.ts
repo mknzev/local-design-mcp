@@ -159,6 +159,14 @@ export function writeDeepAssets(root: Node, dir: string, fsImpl: Pick<typeof fs,
 		for (const c of n.children || []) walk(c);
 	};
 	walk(root);
+	// Repeated icons (svgRef → id of the first identical one) use that one's file
+	const fileById = new Map(written.svgs.map((s) => [s.id, s.file]));
+	const link = (n: Node) => {
+		if (!n || typeof n !== "object") return;
+		if (n.svgRef && fileById.has(n.svgRef)) n.svgFile = fileById.get(n.svgRef);
+		for (const c of n.children || []) link(c);
+	};
+	link(root);
 	return written;
 }
 
