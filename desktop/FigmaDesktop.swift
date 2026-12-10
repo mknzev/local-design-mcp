@@ -46,6 +46,13 @@ final class Desktop: ObservableObject {
     init() {
         mode = Mode(rawValue: UserDefaults.standard.string(forKey: "mcpMode") ?? "") ?? .local
         tunnelID = UserDefaults.standard.string(forKey: "tunnelID") ?? ""
+        // UI preview for design checks: no Keychain reads, no server, shown as running.
+        if ProcessInfo.processInfo.environment["FIGMA_DESKTOP_PREVIEW"] == "1" {
+            token = String(repeating: "x", count: 24)
+            running = true
+            status = "Локальный MCP готов"
+            return
+        }
         token = loadToken(NSUserName())
         tunnelToken = loadToken("OpenAI Secure MCP Tunnel")
     }
@@ -427,65 +434,338 @@ final class Desktop: ObservableObject {
     }
 }
 
+// MARK: - Look (values from the Figma mock «Figma MCP Desktop · Settings», Test File 102:33)
+
+extension Color {
+    init(hex: UInt32, alpha: Double = 1) {
+        self.init(.sRGB, red: Double(hex >> 16 & 255) / 255, green: Double(hex >> 8 & 255) / 255,
+                  blue: Double(hex & 255) / 255, opacity: alpha)
+    }
+    static let windowBg = Color(hex: 0x1E1E20)
+    static let cardBg = Color(hex: 0x2A2A2D)
+    static let hairline = Color.white.opacity(0.07)
+    static let primaryText = Color(hex: 0xF2F2F4)
+    static let secondaryText = Color(hex: 0x9A9AA1)
+    static let buttonBg = Color(hex: 0x3A3A3E)
+    static let accentBlue = Color(hex: 0x0A84FF)
+}
+
+struct PillButtonStyle: ButtonStyle {
+    var primary = false
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .medium))
+            .lineLimit(1)
+            .foregroundStyle(primary ? Color.white : Color.primaryText)
+            .padding(.vertical, 5).padding(.horizontal, 12)
+            .frame(minHeight: 26)
+            .background(RoundedRectangle(cornerRadius: 6).fill(primary ? Color.accentBlue : Color.buttonBg))
+            .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.45)
+            .contentShape(Rectangle())
+    }
+}
+
+struct Card<Content: View>: View {
+    @ViewBuilder var content: Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) { content }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color.cardBg))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.hairline, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+struct Section<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color.secondaryText)
+                .frame(height: 13)
+            content
+        }
+    }
+}
+
+struct Segmented<T: Hashable>: View {
+    let options: [(T, String)]
+    @Binding var selection: T
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.0) { value, title in
+                Button { selection = value } label: {
+                    Text(title)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(selection == value ? Color.primaryText : Color.secondaryText)
+                        .frame(maxWidth: .infinity, minHeight: 26)
+                        .background(RoundedRectangle(cornerRadius: 6)
+                            .fill(selection == value ? Color.white.opacity(0.14) : .clear))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.06)))
+    }
+}
+
+struct TabPicker: View {
+    @Binding var tab: Int
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach([(0, "Настройки"), (1, "Журнал")], id: \.0) { value, title in
+                Button { tab = value } label: {
+                    Text(title)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(tab == value ? Color.primaryText : Color.secondaryText)
+                        .padding(.vertical, 3).padding(.horizontal, 12)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(tab == value ? Color.white.opacity(0.14) : .clear))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.06)))
+    }
+}
+
+struct Row<Trailing: View>: View {
+    var title: String? = nil
+    var subtitle: String
+    var icon: (String, Color)? = nil
+    @ViewBuilder var trailing: Trailing
+    var body: some View {
+        HStack(spacing: 12) {
+            if let icon {
+                Text(icon.0)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(icon.1)
+                    .frame(width: 28, height: 28)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(icon.1.opacity(0.18)))
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                if let title {
+                    Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(Color.primaryText)
+                }
+                Text(subtitle)
+                    .font(.system(size: title == nil ? 12 : 11))
+                    .lineHeight(title == nil ? 16 : 14, size: title == nil ? 12 : 11)
+                    .foregroundStyle(Color.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            trailing
+        }
+        .padding(.vertical, 12).padding(.horizontal, 16)
+    }
+}
+
+extension View {
+    /// Line height in points, as in the Figma mock (SwiftUI on macOS 14 has no lineHeight modifier).
+    func lineHeight(_ height: CGFloat, size: CGFloat) -> some View {
+        let natural = NSLayoutManager().defaultLineHeight(for: NSFont.systemFont(ofSize: size))
+        let spacing = max(0, height - natural)
+        return lineSpacing(spacing).padding(.vertical, spacing / 2)
+    }
+
+    @ViewBuilder func hideWindowTitle() -> some View {
+        if #available(macOS 15.0, *) { toolbar(removing: .title) } else { self }
+    }
+}
+
+struct Hairline: View {
+    var body: some View { Rectangle().fill(Color.hairline).frame(height: 1) }
+}
+
+struct SettingsView: View {
+    @ObservedObject var desktop: Desktop
+
+    private var ready: Bool { desktop.running && (desktop.status.contains("готов") || desktop.status.contains("запущен")) }
+    private var dotColor: Color {
+        ready ? Color(hex: 0x32D74B) : desktop.running ? Color(hex: 0xFF9F0A) : Color(hex: 0x8E8E93)
+    }
+    private var headline: String { ready && desktop.mode == .local ? "MCP работает" : desktop.status }
+    private var detail: String {
+        if !desktop.running { return "Запусти сервер, и клиенты увидят открытые файлы Figma" }
+        return desktop.mode == .local ? "localhost:9300 · плагины в Figma подключаются сами"
+            : "Cloud · OpenAI Tunnel · доступ управляется в ChatGPT"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Card {
+                HStack(spacing: 14) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable().interpolation(.high)
+                        .frame(width: 44, height: 44)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Circle().fill(dotColor).frame(width: 8, height: 8)
+                            Text(headline).font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.primaryText)
+                        }
+                        Text(detail).font(.system(size: 12)).foregroundStyle(Color.secondaryText)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if desktop.running {
+                        Button("Остановить", action: desktop.stop).buttonStyle(PillButtonStyle())
+                    } else {
+                        Button("Запустить", action: desktop.start).buttonStyle(PillButtonStyle(primary: true))
+                    }
+                }
+                .padding(16)
+            }
+
+            Section(title: "Режим") {
+                Segmented(options: Desktop.Mode.allCases.map { ($0, $0.title) }, selection: $desktop.mode)
+                    .allowsHitTesting(!desktop.running)
+                if desktop.mode == .cloud { cloud }
+            }
+
+            Section(title: "Подключить клиент") {
+                Card {
+                    Row(title: "Claude Desktop", subtitle: "Перезапустит Claude, чтобы он увидел сервер",
+                        icon: ("C", Color(hex: 0xD97757))) {
+                        Button("Добавить", action: desktop.configureClaude).buttonStyle(PillButtonStyle())
+                    }
+                    Hairline()
+                    Row(title: "Codex", subtitle: "codex mcp add figma-desktop-local", icon: ("◎", .white)) {
+                        Button("Добавить", action: desktop.configureCodex).buttonStyle(PillButtonStyle())
+                    }
+                    Hairline()
+                    Row(title: "OpenCode", subtitle: "~/.config/opencode/opencode.json", icon: ("O", Color(hex: 0x8E8E93))) {
+                        Button("Добавить", action: desktop.configureOpenCode).buttonStyle(PillButtonStyle())
+                    }
+                }
+            }
+
+            Section(title: "Плагин Figma") {
+                Card {
+                    Row(subtitle: "Один раз импортируй манифест: Plugins → Development → Import plugin from manifest.") {
+                        Button("Показать манифест", action: desktop.showManifest).buttonStyle(PillButtonStyle())
+                    }
+                }
+            }
+
+            Section(title: "Токен Figma · необязательно") {
+                Card {
+                    HStack(spacing: 12) {
+                        Field(placeholder: "figd_…", text: $desktop.token, secure: true)
+                        Button("Сохранить", action: desktop.saveToken).buttonStyle(PillButtonStyle())
+                    }
+                    .frame(minHeight: 30)
+                    .padding(.vertical, 12).padding(.horizontal, 16)
+                }
+                Text("Нужен только для REST: комментарии, версии, библиотеки. Хранится в Keychain.")
+                    .font(.system(size: 11)).foregroundStyle(Color.secondaryText)
+            }
+        }
+        .padding(EdgeInsets(top: 4, leading: 20, bottom: 24, trailing: 20))
+    }
+
+    private var cloud: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                Field(placeholder: "Tunnel ID", text: $desktop.tunnelID).disabled(desktop.running)
+                Field(placeholder: "Runtime API key", text: $desktop.tunnelToken, secure: true).disabled(desktop.running)
+                HStack(spacing: 8) {
+                    Button("Сохранить ключ", action: desktop.saveTunnelToken).buttonStyle(PillButtonStyle())
+                    Button("Скопировать ID", action: desktop.copyTunnelID).buttonStyle(PillButtonStyle())
+                        .disabled(desktop.tunnelID.isEmpty)
+                    Button("tunnel-client…", action: desktop.selectTunnelClient).buttonStyle(PillButtonStyle())
+                        .disabled(desktop.running)
+                }
+                HStack(spacing: 14) {
+                    Link("Настройки OpenAI Tunnel", destination: URL(string: "https://platform.openai.com/settings/organization/tunnels")!)
+                    Link("Добавить в ChatGPT", destination: URL(string: "https://chatgpt.com/#settings/Connectors")!)
+                }.font(.system(size: 12))
+                Text("Cloud даёт полный доступ к инструментам Figma, включая запись. Доступ к коннектору управляется в ChatGPT.")
+                    .font(.system(size: 11)).foregroundStyle(Color.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, 12).padding(.horizontal, 16)
+        }
+    }
+}
+
+struct Field: View {
+    let placeholder: String
+    @Binding var text: String
+    var secure = false
+    var body: some View {
+        Group {
+            if secure { SecureField(placeholder, text: $text) } else { TextField(placeholder, text: $text) }
+        }
+        .textFieldStyle(.plain)
+        .font(.system(size: 13))
+        .foregroundStyle(Color.primaryText)
+        .padding(.vertical, 5).padding(.horizontal, 10)
+        .frame(minHeight: 28)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.25)))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+    }
+}
+
+struct JournalView: View {
+    @ObservedObject var desktop: Desktop
+    var body: some View {
+        Card {
+            ScrollView {
+                Text(desktop.diagnostics.isEmpty ? "Журнал пока пуст." : desktop.diagnostics)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(desktop.diagnostics.isEmpty ? Color.secondaryText : Color.primaryText)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            }
+        }
+        .padding(EdgeInsets(top: 4, leading: 20, bottom: 20, trailing: 20))
+    }
+}
+
 @main
 struct FigmaDesktop: App {
     @StateObject private var desktop = Desktop()
+    @State private var tab = 0
 
     var body: some Scene {
         WindowGroup {
-            TabView {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text(desktop.status).font(.headline)
-                        Picker("Режим MCP", selection: $desktop.mode) {
-                            ForEach(Desktop.Mode.allCases) { Text($0.title).tag($0) }
-                        }.pickerStyle(.segmented).disabled(desktop.running)
-                        if desktop.mode == .cloud {
-                            TextField("Tunnel ID", text: $desktop.tunnelID).disabled(desktop.running)
-                            SecureField("Runtime API key", text: $desktop.tunnelToken).disabled(desktop.running)
-                            HStack {
-                                Button("Сохранить ключ в Keychain", action: desktop.saveTunnelToken)
-                                Button("Скопировать Tunnel ID", action: desktop.copyTunnelID)
-                                    .disabled(desktop.tunnelID.isEmpty)
-                            }
-                            HStack {
-                                Button("Выбрать tunnel-client…", action: desktop.selectTunnelClient).disabled(desktop.running)
-                                Link("Настройки OpenAI Tunnel", destination: URL(string: "https://platform.openai.com/settings/organization/tunnels")!)
-                                Link("Добавить в ChatGPT", destination: URL(string: "https://chatgpt.com/#settings/Connectors")!)
-                            }
-                            Text("Cloud даёт полный доступ к инструментам Figma, включая запись. Доступ к коннектору управляется в ChatGPT.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Button("Запустить", action: desktop.start).disabled(desktop.running)
-                            Button("Остановить", action: desktop.stop).disabled(!desktop.running)
-                        }
-                        Divider()
-                        SecureField("Токен Figma (необязательно)", text: $desktop.token)
-                        Button("Сохранить токен в Keychain", action: desktop.saveToken)
-                        Divider()
-                        Button("Показать манифест плагина", action: desktop.showManifest)
-                        Text("В Figma Desktop импортируй манифест через Plugins → Development. В каждом нужном файле открой Figma MCP Desktop и нажми Connect.")
-                        Divider()
-                        Text("Подключение локальных клиентов")
-                        HStack {
-                            Button("Добавить в Codex", action: desktop.configureCodex)
-                            Button("Добавить в Claude Desktop", action: desktop.configureClaude)
-                            Button("Добавить в OpenCode", action: desktop.configureOpenCode)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding()
-                }.tabItem { Text("Настройки") }
-                ScrollView {
-                    Text(desktop.diagnostics.isEmpty ? "Журнал пока пуст." : desktop.diagnostics)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }.padding().tabItem { Text("Диагностика") }
+            Group {
+                if tab == 0 {
+                    ScrollView { SettingsView(desktop: desktop) }
+                } else {
+                    JournalView(desktop: desktop)
+                }
             }
-            .frame(minWidth: 620, minHeight: 540)
+            .frame(width: 680)
+            .frame(minHeight: 606, maxHeight: .infinity, alignment: .top)
+            .background(Color.windowBg.ignoresSafeArea())
+            .preferredColorScheme(.dark)
+            .tint(Color.accentBlue)
+            .navigationTitle("")
+            .toolbar {
+                if #available(macOS 26.0, *) {
+                    ToolbarSpacer(.flexible)
+                    // The toolbar keeps items ~4pt from the edge; the cards sit at 20pt.
+                    ToolbarItem { TabPicker(tab: $tab).padding(.trailing, 16) }.sharedBackgroundVisibility(.hidden)
+                } else {
+                    ToolbarItem { TabPicker(tab: $tab).padding(.trailing, 16) }
+                }
+            }
+            .hideWindowTitle()
+            .toolbarBackground(Color.windowBg, for: .windowToolbar)
+            .onAppear {
+                // macOS focuses the first text field (the token) and selects it; start with nothing focused.
+                DispatchQueue.main.async { NSApp.windows.forEach { $0.makeFirstResponder(nil) } }
+            }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                 desktop.stop()
             }
         }
+        .windowResizability(.contentSize)
+        .windowToolbarStyle(.unified)
     }
 }
