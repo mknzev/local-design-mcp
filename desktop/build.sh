@@ -98,5 +98,17 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 swiftc -target "$(uname -m)-apple-macosx14.0" -parse-as-library -module-cache-path "$output/swift-cache" -o "$app/Contents/MacOS/Figma MCP Desktop" desktop/FigmaDesktop.swift
-codesign --force --sign - "$app"
+# A stable identity keeps Keychain's "Always Allow" across rebuilds: an ad-hoc
+# signature changes with every build, so macOS asks again each time.
+# Create one once with scripts/desktop-signing-cert.sh, or set FIGMA_DESKTOP_SIGN_IDENTITY.
+identity=${FIGMA_DESKTOP_SIGN_IDENTITY:-}
+if [ -z "$identity" ] && security find-certificate -c "Figma MCP Desktop Local" >/dev/null 2>&1; then
+  identity="Figma MCP Desktop Local"
+fi
+if [ -n "$identity" ]; then
+  codesign --force --sign "$identity" "$app"
+else
+  echo "Signing ad-hoc: Keychain will ask again after this build (see scripts/desktop-signing-cert.sh)." >&2
+  codesign --force --sign - "$app"
+fi
 ditto -c -k --keepParent "$app" "$output/Figma MCP Desktop.zip"
