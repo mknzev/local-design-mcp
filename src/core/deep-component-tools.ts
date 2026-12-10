@@ -18,6 +18,16 @@ import { deepTreeToSpec, SPEC_LEGEND } from "./deep-spec.js";
 
 const logger = createChildLogger({ component: "deep-component-tools" });
 
+function svgNote(data: any, limitSuffix: string): string | null {
+	if (data._svgAborted === "network") {
+		return `SVG export stopped after Figma could not reach its servers (library icons need the network)${data._svgSkipped ? `; ${data._svgSkipped} vector node(s) have no svg` : ""} — retry when online, or pass exportSvg: false.`;
+	}
+	if (data._svgAborted === "time") {
+		return `SVG export hit its 15 s budget; ${data._svgSkipped || 0} vector node(s) have no svg — target a child node for them.`;
+	}
+	return data._svgSkipped ? `${data._svgSkipped} more vector nodes were not exported ${limitSuffix}` : null;
+}
+
 export function registerDeepComponentTools(
 	server: McpServer,
 	getDesktopConnector: () => Promise<any>,
@@ -95,7 +105,7 @@ export function registerDeepComponentTools(
 						assets ? `Assets saved to ${assets.dir} (svg:/image: paths are relative to it).` : null,
 						!assets && imageFills ? `${imageFills} image fill(s) — pass assetsDir to save them as files.` : null,
 						imagesSkipped ? `${imagesSkipped} image(s) were too large to transfer — target a child node.` : null,
-						data._svgSkipped ? `${data._svgSkipped} more vector nodes were not exported (200 per call).` : null,
+						svgNote(data, "(200 per call)."),
 					].filter(Boolean);
 					return {
 						content: [{
@@ -154,7 +164,7 @@ return out;`,
 							assets ? `Assets saved to ${assets.dir} (paths in the tree are relative to it).` : "x/y are relative to the parent; vector art is in `svg`.",
 							!assets && imageFills ? `${imageFills} image fill(s) found — pass assetsDir to save them as files.` : null,
 							imagesSkipped ? `${imagesSkipped} image(s) were too large to transfer in one call — target a child node.` : null,
-							data._svgSkipped ? `${data._svgSkipped} more vector nodes were not exported (200 per call) — target a child node for them.` : null,
+							svgNote(data, "(200 per call) — target a child node for them."),
 							"Use this data to generate production-quality, token-aware, accessible code.",
 							sizeKB > 200
 								? "Response is large — consider targeting a specific child node for deeper analysis."

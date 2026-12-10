@@ -2077,6 +2077,11 @@ figma.ui.onmessage = async (msg) => {
       var IMAGE_BYTES_LIMIT = 40 * 1024 * 1024;
       var SVG_LIMIT = 200, SVG_MAX_BYTES = 40000, SVG_MAX_SIZE = 512;
       var svgCount = 0, svgSkipped = 0;
+      // Exporting instances of library components can make Figma fetch the
+      // library; offline or on a flaky network every such export fails only
+      // after ~10 s. Stop exporting after the first network failure and cap the
+      // total time, so the tree still comes back before the client times out.
+      var SVG_TIME_BUDGET_MS = 15000, svgStarted = Date.now(), svgAborted = null;
       var VECTOR_TYPES = { VECTOR: 1, BOOLEAN_OPERATION: 1, STAR: 1, POLYGON: 1, LINE: 1 };
       // Icon fonts (SF Symbols etc.) live in the Unicode private-use areas. The
       // font is not on the web, so such text is exported as vector art too.
@@ -2124,7 +2129,9 @@ figma.ui.onmessage = async (msg) => {
         }
 
         // Vector art -> SVG markup (children are not walked: they hold no path data)
-        if (exportSvg && isVectorArt(n)) {
+        if (exportSvg && !svgAborted && Date.now() - svgStarted > SVG_TIME_BUDGET_MS) svgAborted = 'time';
+        if (exportSvg && svgAborted && isVectorArt(n)) svgSkipped++;
+        if (exportSvg && !svgAborted && isVectorArt(n)) {
           if (svgCount < SVG_LIMIT) {
             try {
               var svgText = await n.exportAsync({ format: 'SVG_STRING' });
@@ -2146,6 +2153,7 @@ figma.ui.onmessage = async (msg) => {
               nodeData._svgTooLarge = svgText.length;
             } catch (e) {
               nodeData._svgError = e && e.message ? e.message : String(e);
+              if (/connection|network|internet/i.test(nodeData._svgError)) svgAborted = 'network';
             }
           } else {
             svgSkipped++;
@@ -2193,6 +2201,7 @@ figma.ui.onmessage = async (msg) => {
         if (skipped) result._imagesSkipped = skipped;
       }
       if (svgSkipped) result._svgSkipped = svgSkipped;
+      if (svgAborted) result._svgAborted = svgAborted;
       result._maxDepthUsed = (maxDepth === Infinity) ? 'unlimited' : maxDepth;
 
       // figma.mixed is a Symbol; it cannot cross figma.ui.postMessage

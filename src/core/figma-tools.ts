@@ -4390,9 +4390,15 @@ export function registerFigmaAPITools(
 					.describe(
 						"Local Mode only: write the export to this file (folders are created) at the exact requested scale, without the 1568px cap — e.g. a reference render to diff an implementation against pixel by pixel. The image is attached to the reply only if it fits under the cap.",
 					),
+				fileKey: z
+					.string()
+					.optional()
+					.describe(
+						"Local Mode: capture from this open file (see figma_list_open_files) without changing the active one.",
+					),
 			}),
 		},
-		async ({ nodeId, format, scale, savePath }) => {
+		async ({ nodeId, format, scale, savePath, fileKey }) => {
 			try {
 				logger.info(
 					{ nodeId, format, scale },
@@ -4415,7 +4421,7 @@ export function registerFigmaAPITools(
 					}
 					result = await connector.captureScreenshot(
 						nodeId || "",
-						savePath ? { format, scale, fullResolution: true } : { format, scale },
+						{ format, scale, ...(savePath ? { fullResolution: true } : {}), ...(fileKey ? { fileKey } : {}) },
 					);
 					// Wrap in expected format only if connector returns raw data without a success flag
 					if (result && typeof result.success === "undefined" && result.image) {
