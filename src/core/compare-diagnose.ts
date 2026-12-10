@@ -39,7 +39,9 @@ export interface LayerProps {
 		/** Set on synthetic layers that stand for one styled run of a mixed-style text */
 		segmentOf?: string;
 	};
-	layout?: { mode: string; gap: number; padding: number[]; wrap?: boolean };
+	layout?: { mode: string; gap: number; padding: number[]; wrap?: boolean; between?: boolean };
+	/** Auto-layout sizing per axis: FILL stretches with the parent, HUG follows the content */
+	sizing?: { w: "FIXED" | "HUG" | "FILL"; h: "FIXED" | "HUG" | "FILL" };
 	/** Partial ellipse (ring / pie): sweep in degrees and inner radius ratio */
 	arc?: { sweep: number; inner: number };
 	/** Text of all descendant text layers (frames/groups), used to match containers */
@@ -173,6 +175,10 @@ function matchScore(layer: DiagLayer, e: DomElement, figmaTexts?: Set<string>): 
 			if (e.textBox) score = Math.max(score, iou(e.textBox, layer) + (a === b ? 0.6 : 0));
 		} else score -= 0.15;
 	} else if (e.text && layer.type !== "FRAME" && layer.type !== "INSTANCE" && layer.type !== "COMPONENT") score -= 0.1;
+	// Boxes of the same size (a full-screen overlay over the page, a card on its backdrop) are told
+	// apart by what they paint
+	const fill = layer.props?.fill, bg = !chars && fill && !layer.props?.image && !layer.props?.gradient ? parseCss(e.style?.background) : null;
+	if (bg && bg[3] > 0.05) score += dist(bg, fromHex(fill!)) <= 12 ? 0.15 : -0.15;
 	return score;
 }
 
@@ -201,7 +207,9 @@ function geometryLayer(layer: DiagLayer, el: DomElement, layers: DiagLayer[]): D
 	// The element is a padded box around its own text (chip, button): Figma draws that box as the text's parent frame
 	const padded = el.textBox && (el.w - el.textBox.w > 8 || el.h - el.textBox.h > 6);
 	const parent = layers.find((l) => l.id === layer.parent);
-	if (padded && parent && parent.depth > 0 && !parent.props?.text && (parent.props?.layout || parent.props?.fill) && Math.abs(parent.w - el.w) < parent.w * 0.5 && Math.abs(parent.h - el.h) < 8) return parent;
+	if (padded && parent && parent.depth > 0 && !parent.props?.text && (parent.props?.layout || parent.props?.fill) && Math.abs(parent.w - el.w) < parent.w * 0.5 && Math.abs(parent.h - el.h) < 8
+		// a text that stretches inside a wider row (a name next to badges) is still the text, not the row
+		&& Math.abs(parent.w - el.w) < Math.abs(layer.w - el.w)) return parent;
 	const own = el.textBox ? iou(el.textBox, layer) : iou(el, layer);
 	if (iou(el, layer) > 0.7) return layer;
 	let best = layer, bestIou = iou(el, layer);
@@ -281,9 +289,19 @@ export function pairIssues(p: PairInfo, layers: DiagLayer[], opts: { geometry: b
 				const sameAxis = (GL.mode === "horizontal") === (S.flexDirection === "row");
 				if (sameAxis && Math.abs(S.gap - GL.gap) >= 1) issues.push(`gap on ${sel}: ${r1(S.gap)}px → ${GL.gap}px (Figma ${GL.mode} auto layout spacing).`);
 			}
-			const textSized = !!el.allText && (opts.fontsBroken || (!!GL && Math.abs(el.w - geo.w) <= Math.max(3, geo.w * 0.05) && Math.abs(el.h - geo.h) <= 1.5));
+			// A box sized by its text may differ by a few % with another font build; a box sized
+			// from outside (fixed, or filling its parent) may not
+			const hugW = !geo.props?.sizing || geo.props.sizing.w === "HUG";
+			const textSized = !!el.allText && hugW && (opts.fontsBroken || (!!GL && Math.abs(el.w - geo.w) <= Math.max(3, geo.w * 0.05) && Math.abs(el.h - geo.h) <= 1.5));
 			const paddingExplains = issues.some((i) => i.startsWith("padding"));
-			if (!textSized && !paddingExplains && (Math.abs(el.w - geo.w) >= 1.5 || Math.abs(el.h - geo.h) >= 1.5)) issues.push(`Size: ${sel} is ${r1(el.w)}×${r1(el.h)}; Figma ${gname} is ${r1(geo.w)}×${r1(geo.h)}.`);
+			if (!textSized && !paddingExplains && (Math.abs(el.w - geo.w) >= 1.5 || Math.abs(el.h - geo.h) >= 1.5)) {
+				// A box that fills its row in Figma but came out bigger: a flex item grew with its content
+				const pl = layers.find((l) => l.id === geo.parent)?.props?.layout;
+				const sz = geo.props?.sizing;
+				const grewW = sz?.w === "FILL" && el.w - geo.w >= 4 && pl?.mode === "horizontal", grewH = sz?.h === "FILL" && el.h - geo.h >= 4 && pl?.mode === "vertical";
+				const hint = grewW || grewH ? ` In Figma it fills the free space of its ${grewW ? "row" : "column"}; a flex item that grew with its content needs ${grewW ? "min-width" : "min-height"}: 0 (and overflow: hidden / text-overflow: ellipsis on what is too long).` : "";
+				issues.push(`Size: ${sel} is ${r1(el.w)}×${r1(el.h)}; Figma ${gname} is ${r1(geo.w)}×${r1(geo.h)}.${hint}`);
+			}
 		} else {
 			const lhWrong = typeof P.text!.lineHeight === "number" && Math.abs((px(S.lineHeight) ?? -99) - (P.text!.lineHeight as number)) >= 1;
 			const fixedW = P.text!.autoResize === "HEIGHT" || P.text!.autoResize === "NONE";
@@ -465,6 +483,7 @@ export function auditPairs(layersIn: DiagLayer[], elements: DomElement[]): Audit
 	for (const layer of layers) {
 		if (layer.w < 1 || layer.h < 1) continue;
 		for (const e of elements) {
+			if (e.i === -1 && layer.depth > 0) continue; // <body> stands for the frame only
 			let sc = matchScore(layer, e, figmaTexts);
 			// The frame itself: <body> and the page's own wrapper (.card filling the viewport) cover the same box.
 			// Prefer the element that paints it (background, radius, shadow), then any real element over <body>.
@@ -544,6 +563,12 @@ export function auditPairs(layersIn: DiagLayer[], elements: DomElement[]): Audit
 			run ? run.push(l) : runs.push([l]);
 		}
 		const driftK: number[] = [];
+		// space-between: children sit where the container's size puts them — no gap to fix
+		if (L.between) {
+			const cp = pairs.get(container.id);
+			if (cp && Math.abs(vertical ? cp.el.h - container.h : cp.el.w - container.w) >= 1.5) for (const l of kidsAll) if (pairs.has(l.id)) driftExplained.add(l.id);
+			continue;
+		}
 		for (const all of runs) {
 		// Expected offset of each child from what happened before it: siblings that grew/shrank or are missing
 		let carried = 0;
@@ -617,8 +642,46 @@ export function auditPairs(layersIn: DiagLayer[], elements: DomElement[]): Audit
 	for (const [id, list] of issues) {
 		const l = byId.get(id)!;
 		if (!l.props?.layout) continue;
-		const childExplains = gapContainers.has(id) || missing.some((m) => isDescendant(m, id, byId)) || [...issues.entries()].some(([cid, cl]) => cid !== id && isDescendant(byId.get(cid)!, id, byId) && cl.some((i) => /^(Size|padding)/.test(i)));
-		if (childExplains) { const kept = list.filter((i) => !i.startsWith("Size")); kept.length ? issues.set(id, kept) : issues.delete(id); }
+		const p = pairs.get(id);
+		if (!p || !list.some((i) => i.startsWith("Size"))) continue;
+		// Per axis: only a box that hugs its content changes size with its children; a fixed or
+		// filling box is sized from outside, so a wrong size there is its own mistake
+		const explainedAxis = (axis: "w" | "h") => {
+			const d = axis === "w" ? p.el.w - p.geo.w : p.el.h - p.geo.h;
+			if (Math.abs(d) < 1.5) return true;
+			const how = l.props?.sizing?.[axis];
+			if (how === "FILL" || how === "FIXED") return false;
+			if (gapContainers.has(id)) return true;
+			if (d < 0 && missing.some((m) => isDescendant(m, id, byId) && (axis === "w" ? m.w : m.h) >= -d * 0.5)) return true;
+			return [...issues.entries()].some(([cid, cl]) => {
+				if (cid === id || !isDescendant(byId.get(cid)!, id, byId) || !cl.some((i) => /^(Size|padding)/.test(i))) return false;
+				const q = pairs.get(cid); if (!q) return true;
+				const dc = axis === "w" ? q.el.w - q.geo.w : q.el.h - q.geo.h;
+				return Math.sign(dc) === Math.sign(d) && Math.abs(dc) >= Math.abs(d) * 0.5;
+			});
+		};
+		if (explainedAxis("w") && explainedAxis("h")) { const kept = list.filter((i) => !i.startsWith("Size")); kept.length ? issues.set(id, kept) : issues.delete(id); }
+	}
+	// Sizes nobody can see: a box without paint shows its size only through its children (reported
+	// on their own), and a filling box grew because its parent did. The exception is a filling box
+	// that grew while its parent did not: the flex item refused to shrink (min-width: auto) and
+	// pushes its siblings out.
+	for (const [id, list] of [...issues]) {
+		const p = pairs.get(id);
+		if (!p || !list.some((i) => i.startsWith("Size"))) continue;
+		const G = p.geo.props || {};
+		const painted = !!(G.fill || G.stroke || G.shadow || G.gradient || G.image || G.innerShadow);
+		let pp: PairInfo | undefined;
+		for (let a = p.geo.parent ? byId.get(p.geo.parent) : undefined; a && !pp; a = a.parent ? byId.get(a.parent) : undefined) pp = pairs.get(a.id);
+		const invisible = (axis: "w" | "h") => {
+			const d = axis === "w" ? p.el.w - p.geo.w : p.el.h - p.geo.h;
+			if (Math.abs(d) < 1.5) return true;
+			const fill = G.sizing?.[axis] === "FILL";
+			const pd = pp ? (axis === "w" ? pp.el.w - pp.geo.w : pp.el.h - pp.geo.h) : 0;
+			if (fill && Math.sign(pd) === Math.sign(d) && Math.abs(pd) >= Math.abs(d) - 1.5) return true;
+			return !painted && !(fill && d >= 4);
+		};
+		if (invisible("w") && invisible("h")) { const kept = list.filter((i) => !i.startsWith("Size")); kept.length ? issues.set(id, kept) : issues.delete(id); }
 	}
 	return { pairs, gapContainers, figmaTexts, fontsBroken, reportGeometry, issues, layout, missing };
 }
@@ -804,6 +867,7 @@ const PRIORITY: Array<[RegExp, number]> = [
 	[/^Gap:/, 1],
 	[/^backdrop-filter on .* is switched off/, 1],
 	[/^Stacking:/, 2],
+	[/^Size: .* needs min-(width|height): 0/, 2], // an overflowing flex item pushes everything after it
 	[/^(rotation|width on)/, 4],
 	[/^Text differs/, 2],
 	[/^(Font|font-|line-height|letter-spacing)/, 3],

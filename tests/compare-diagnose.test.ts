@@ -155,3 +155,56 @@ describe("auditPairs: strokes, effects, rotation, text styling, stacking", () =>
 		expect(todo).toContain("[Badge] Stacking: `div.badge` is drawn under `div.card`, but in Figma «Badge» is above «Card» — raise it (z-index, or move it later in the DOM).");
 	});
 });
+
+describe("auditPairs: pairing and sizes found in a real screen", () => {
+	const frame: DiagLayer = { id: "F", name: "Screen", type: "FRAME", x: 0, y: 0, w: 1000, h: 600, depth: 0, props: { fill: "#D1D1D1", layout: { mode: "horizontal", gap: 0, padding: [0, 0, 0, 0] } } };
+	const pageBody = { ...el("body", 0, 0, 1000, 600, {}, { background: "rgb(209, 209, 209)" }), i: -1 };
+
+	it("tells a full-screen overlay from the page by its colour", () => {
+		const overlay: DiagLayer = { id: "O", name: "overlay", type: "RECTANGLE", x: 0, y: 0, w: 1000, h: 600, depth: 1, parent: "F", props: { fill: "#000000", opacity: 0.4 } };
+		const els = [pageBody, el("div.root", 0, 0, 1000, 600, {}, { background: "rgb(209, 209, 209)" }), el("div.overlay", 0, 0, 1000, 600, {}, { background: "rgba(0, 0, 0, 0.4)" })];
+		const audit = auditPairs([frame, overlay], els);
+		expect(audit.pairs.get("O")!.el.selector).toBe("div.overlay");
+		expect(audit.pairs.get("F")!.el.selector).not.toBe("div.overlay");
+		expect([...audit.issues.values()].flat().some((i) => /background on/.test(i))).toBe(false);
+	});
+
+	it("compares a stretched name with its own text box, not with the row around it", () => {
+		const row: DiagLayer = { id: "R", name: "box", type: "FRAME", x: 10, y: 10, w: 248, h: 20, depth: 1, parent: "F", props: { layout: { mode: "horizontal", gap: 8, padding: [0, 0, 0, 0] } } };
+		const name: DiagLayer = { id: "N", name: "#Name", type: "TEXT", x: 10, y: 10, w: 121, h: 20, depth: 2, parent: "R", props: { fill: "#111827", text: { chars: "Ирина Петрова", family: "Inter", style: "Medium", weight: 500, size: 14, lineHeight: 20, autoResize: "NONE" } } };
+		const els = [pageBody, el("div.row", 10, 10, 248, 20),
+			el("span.nm", 10, 10, 122, 20, { text: "Ирина Петрова", textBox: { x: 10, y: 10, w: 100, h: 20 }, renderedFonts: ["Inter"] }, { fontSize: "14px", fontWeight: "500", lineHeight: "20px", color: "rgb(17, 24, 39)" })];
+		const audit = auditPairs([frame, row, name], els);
+		expect(audit.pairs.get("N")!.geo.id).toBe("N");
+		expect([...audit.issues.values()].flat().some((i) => /248/.test(i))).toBe(false);
+	});
+
+	it("reports a filling panel that grew with its content (min-width: auto), first", () => {
+		const area: DiagLayer = { id: "A", name: "Inbox area", type: "FRAME", x: 200, y: 0, w: 800, h: 600, depth: 1, parent: "F", props: { layout: { mode: "horizontal", gap: 0, padding: [0, 0, 0, 0] }, sizing: { w: "FILL", h: "FILL" }, allText: "Чат" } };
+		const conv: DiagLayer = { id: "C", name: "Conversation", type: "FRAME", x: 200, y: 0, w: 500, h: 600, depth: 2, parent: "A", props: { fill: "#FDFDFD", layout: { mode: "vertical", gap: 0, padding: [0, 0, 0, 0] }, sizing: { w: "FILL", h: "FILL" }, allText: "Чат" } };
+		const det: DiagLayer = { id: "D", name: "Details", type: "FRAME", x: 700, y: 0, w: 300, h: 600, depth: 2, parent: "A", props: { fill: "#FFFFFF" } };
+		const els = [pageBody, el("div.inbox", 200, 0, 823, 600, { allText: "Чат" }), el("div.conv", 200, 0, 523, 600, { allText: "Чат" }, { background: "rgb(253, 253, 253)" }), el("div.det", 723, 0, 300, 600, {}, { background: "rgb(255, 255, 255)" })];
+		const layers = [frame, area, conv, det];
+		const todo = buildTodo([], [], 12, auditPairs(layers, els), layers);
+		expect(todo[0]).toMatch(/^\[Inbox area\] Size: `div.inbox` is 823×600; Figma «Inbox area» is 800×600\. .*min-width: 0/);
+		expect(todo.some((t) => t.startsWith("[Details] Position"))).toBe(false); // pushed by its sibling
+	});
+
+	it("does not report a gap for space-between children of a box that is wider", () => {
+		const head: DiagLayer = { id: "H", name: "head", type: "FRAME", x: 0, y: 0, w: 500, h: 56, depth: 1, parent: "F", props: { layout: { mode: "horizontal", gap: 0, padding: [0, 12, 0, 12], between: true }, sizing: { w: "FILL", h: "FIXED" }, fill: "#FFFFFF" } };
+		const kids = [0, 1, 2].map((i): DiagLayer => ({ id: "k" + i, name: "k" + i, type: "FRAME", x: 12 + i * 200, y: 12, w: 76, h: 32, depth: 2, parent: "H", props: { fill: "#EEEEEE" } }));
+		const els = [pageBody, el("div.head", 0, 0, 530, 56, {}, { background: "rgb(255, 255, 255)" }), ...kids.map((k, i) => el(`div.k${i}`, 12 + i * 215, 12, 76, 32, {}, { background: "rgb(238, 238, 238)" }))];
+		const layers = [frame, head, ...kids];
+		const todo = buildTodo([], [], 12, auditPairs(layers, els), layers);
+		expect(todo.some((t) => t.startsWith("Gap:"))).toBe(false);
+		expect(todo.some((t) => /Position/.test(t))).toBe(false);
+		expect(todo.some((t) => t.startsWith("[head] Size"))).toBe(true);
+	});
+
+	it("does not report the size of a box nobody can see", () => {
+		const menu: DiagLayer = { id: "M", name: "menu", type: "FRAME", x: 0, y: 0, w: 200, h: 600, depth: 1, parent: "F", props: { layout: { mode: "vertical", gap: 2, padding: [8, 8, 8, 8] }, sizing: { w: "FIXED", h: "FILL" } } };
+		const els = [pageBody, el("div.menu", 0, 0, 200, 420)];
+		const layers = [frame, menu];
+		expect(buildTodo([], [], 12, auditPairs(layers, els), layers)).toEqual([]);
+	});
+});

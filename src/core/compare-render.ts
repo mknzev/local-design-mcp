@@ -448,7 +448,8 @@ const props = (n) => {
   if ('findAll' in n && n.type !== 'TEXT') {
     try { const t = n.findAll((c) => c.type === 'TEXT' && c.visible !== false).map((c) => c.characters).join(' ').replace(/\s+/g, ' ').trim(); if (t) p.allText = t.slice(0, 160); } catch (e) {}
   }
-  if (n.layoutMode && n.layoutMode !== 'NONE') p.layout = { mode: n.layoutMode.toLowerCase(), gap: n.itemSpacing, padding: [n.paddingTop, n.paddingRight, n.paddingBottom, n.paddingLeft], wrap: n.layoutWrap === 'WRAP' };
+  if (n.layoutMode && n.layoutMode !== 'NONE') p.layout = { mode: n.layoutMode.toLowerCase(), gap: n.itemSpacing, padding: [n.paddingTop, n.paddingRight, n.paddingBottom, n.paddingLeft], wrap: n.layoutWrap === 'WRAP', ...(n.primaryAxisAlignItems === 'SPACE_BETWEEN' ? { between: true } : {}) };
+  try { if (n.layoutSizingHorizontal && n.layoutSizingVertical && (n.children || n.layoutMode)) p.sizing = { w: n.layoutSizingHorizontal, h: n.layoutSizingVertical }; } catch (e) {}
   return p;
 };
 out.push({ id: root.id, name: root.name, type: root.type, x: 0, y: 0, w: root.width, h: root.height, depth: 0, props: props(root) });
