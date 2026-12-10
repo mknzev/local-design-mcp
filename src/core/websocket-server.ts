@@ -13,6 +13,7 @@
  * Data flow: MCP Server ←WebSocket→ ui.html ←postMessage→ code.js ←figma.*→ Figma
  */
 
+import { currentClientId } from './request-context.js';
 import { WebSocketServer as WSServer, WebSocket } from 'ws';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'events';
@@ -268,6 +269,14 @@ export class FigmaWebSocketServer extends EventEmitter {
    * again), on an explicit switch, or on unlock.
    */
   private _heldPin: { fileKey: string; fileName: string | null } | null = null;
+  /**
+   * Pins that belong to one MCP client (agent session), keyed by the client id
+   * the HTTP transport puts in the request context. A client with a pin always
+   * targets its own file, whatever the shared active file or another client's
+   * pin is, so two sessions can each pin a different file. Clients without an id
+   * (stdio) share the server-wide target as before.
+   */
+  private clientPins: Map<string, { fileKey: string; fileName: string | null; usedAt: number }> = new Map();
   private pendingRequests: Map<string, PendingRequest> = new Map();
   private abandonedRequests: Map<string, AbandonedRequest> = new Map();
   private stalledFiles: Map<string, StalledFile> = new Map();
@@ -975,11 +984,16 @@ export class FigmaWebSocketServer extends EventEmitter {
    */
   sendCommand(method: string, params: Record<string, any> = {}, timeoutMs = 15000, targetFileKey?: string): Promise<any> {
     return new Promise((resolve, reject) => {
-      if (!targetFileKey && this._heldPin) {
+      const pin = targetFileKey ? null : this.clientPin();
+      if (pin && !this.isOpen(pin.fileKey)) {
+        reject(new Error(heldPinMessage(pin)));
+        return;
+      }
+      if (!targetFileKey && !pin && this._heldPin) {
         reject(new Error(heldPinMessage(this._heldPin)));
         return;
       }
-      const fileKey = targetFileKey || this._activeFileKey;
+      const fileKey = targetFileKey || pin?.fileKey || this._activeFileKey;
 
       if (!fileKey) {
         reject(new Error('No active file connected. Make sure the Desktop Bridge plugin is open in Figma.'));
@@ -1148,8 +1162,8 @@ export class FigmaWebSocketServer extends EventEmitter {
    * Returns null if no file is active or connected.
    */
   getConnectedFileInfo(): ConnectedFileInfo | null {
-    if (!this._activeFileKey) return null;
-    const client = this.clients.get(this._activeFileKey);
+    if (!this.target) return null;
+    const client = this.clients.get(this.target);
     return client?.fileInfo || null;
   }
 
@@ -1157,8 +1171,8 @@ export class FigmaWebSocketServer extends EventEmitter {
    * Get the current user selection in the active Figma file
    */
   getCurrentSelection(): SelectionInfo | null {
-    if (!this._activeFileKey) return null;
-    const client = this.clients.get(this._activeFileKey);
+    if (!this.target) return null;
+    const client = this.clients.get(this.target);
     return client?.selection || null;
   }
 
@@ -1169,8 +1183,8 @@ export class FigmaWebSocketServer extends EventEmitter {
     count?: number;
     since?: number;
   }): DocumentChangeEntry[] {
-    if (!this._activeFileKey) return [];
-    const client = this.clients.get(this._activeFileKey);
+    if (!this.target) return [];
+    const client = this.clients.get(this.target);
     if (!client) return [];
 
     let filtered = [...client.documentChanges];
@@ -1190,8 +1204,8 @@ export class FigmaWebSocketServer extends EventEmitter {
    * Clear document change buffer for the active file
    */
   clearDocumentChanges(): number {
-    if (!this._activeFileKey) return 0;
-    const client = this.clients.get(this._activeFileKey);
+    if (!this.target) return 0;
+    const client = this.clients.get(this.target);
     if (!client) return 0;
     const count = client.documentChanges.length;
     client.documentChanges = [];
@@ -1214,7 +1228,7 @@ export class FigmaWebSocketServer extends EventEmitter {
     until?: number;
     nodeIds?: string[];
   }): MetadataChangeEntry[] {
-    const fileKey = options?.fileKey ?? this._activeFileKey;
+    const fileKey = options?.fileKey ?? this.target;
     if (!fileKey) return [];
     const client = this.clients.get(fileKey);
     if (!client) return [];
@@ -1239,8 +1253,8 @@ export class FigmaWebSocketServer extends EventEmitter {
    * v1.25.0: Clear metadata-change buffer for the active file.
    */
   clearMetadataChanges(): number {
-    if (!this._activeFileKey) return 0;
-    const client = this.clients.get(this._activeFileKey);
+    if (!this.target) return 0;
+    const client = this.clients.get(this.target);
     if (!client) return 0;
     const count = client.metadataChanges.length;
     client.metadataChanges = [];
@@ -1255,8 +1269,8 @@ export class FigmaWebSocketServer extends EventEmitter {
     level?: ConsoleLogEntry['level'] | 'all';
     since?: number;
   }): ConsoleLogEntry[] {
-    if (!this._activeFileKey) return [];
-    const client = this.clients.get(this._activeFileKey);
+    if (!this.target) return [];
+    const client = this.clients.get(this.target);
     if (!client) return [];
 
     let filtered = [...client.consoleLogs];
@@ -1280,8 +1294,8 @@ export class FigmaWebSocketServer extends EventEmitter {
    * Clear console log buffer for the active file
    */
   clearConsoleLogs(): number {
-    if (!this._activeFileKey) return 0;
-    const client = this.clients.get(this._activeFileKey);
+    if (!this.target) return 0;
+    const client = this.clients.get(this.target);
     if (!client) return 0;
     const count = client.consoleLogs.length;
     client.consoleLogs = [];
@@ -1292,7 +1306,7 @@ export class FigmaWebSocketServer extends EventEmitter {
    * Get console monitoring status for the active file
    */
   getConsoleStatus() {
-    const client = this._activeFileKey ? this.clients.get(this._activeFileKey) : null;
+    const client = this.target ? this.clients.get(this.target) : null;
     const logs = client?.consoleLogs || [];
 
     return {
@@ -1320,7 +1334,7 @@ export class FigmaWebSocketServer extends EventEmitter {
       if (client.ws.readyState === WebSocket.OPEN) {
         files.push({
           ...client.fileInfo,
-          isActive: fileKey === this._activeFileKey,
+          isActive: fileKey === this.target,
         });
       }
     }
@@ -1332,8 +1346,8 @@ export class FigmaWebSocketServer extends EventEmitter {
    * Returns null if no active client or no pong received yet.
    */
   getActiveClientLastPongAt(): number | null {
-    if (!this._activeFileKey) return null;
-    const client = this.clients.get(this._activeFileKey);
+    if (!this.target) return null;
+    const client = this.clients.get(this.target);
     return client?.lastPongAt ?? null;
   }
 
@@ -1347,30 +1361,48 @@ export class FigmaWebSocketServer extends EventEmitter {
    */
   setActiveFile(fileKey: string, lock = false): boolean {
     const client = this.clients.get(fileKey);
-    if (client && client.ws.readyState === WebSocket.OPEN) {
+    const open = !!client && client.ws.readyState === WebSocket.OPEN;
+    const clientId = currentClientId();
+    if (clientId) {
+      if (lock) {
+        if (!open) return false;
+        this.setClientPin(clientId, fileKey, client!.fileInfo.fileName ?? null);
+        logger.info({ fileKey, fileName: client!.fileInfo.fileName, clientId }, 'Target pinned for one client');
+        return true;
+      }
+      this.clientPins.delete(clientId);
+    }
+    if (open) {
       this._activeFileKey = fileKey;
       this._targetLocked = lock;
       this._heldPin = null;
-      logger.info({ fileKey, fileName: client.fileInfo.fileName, locked: lock }, 'Active file switched');
-      this.emit('activeFileChanged', { fileKey, fileName: client.fileInfo.fileName, locked: lock });
+      logger.info({ fileKey, fileName: client!.fileInfo.fileName, locked: lock }, 'Active file switched');
+      this.emit('activeFileChanged', { fileKey, fileName: client!.fileInfo.fileName, locked: lock });
       return true;
     }
     return false;
   }
 
   /**
-   * Get the currently active file's key
+   * Get the key of the file this caller targets: its own pin if it has one,
+   * else the shared active file.
    */
   getActiveFileKey(): string | null {
-    return this._activeFileKey;
+    return this.target;
   }
 
   /**
-   * Pin the current active file so connections, reconnects, and user
-   * interaction won't move the target. Returns false if no file is active.
+   * Pin the current target so connections, reconnects, and user interaction
+   * won't move it. Returns false if no file is active.
    */
   lockTarget(): boolean {
-    if (!this._activeFileKey) return false;
+    const fileKey = this.target;
+    if (!fileKey) return false;
+    const clientId = currentClientId();
+    if (clientId) {
+      this.setClientPin(clientId, fileKey, this.clients.get(fileKey)?.fileInfo.fileName ?? null);
+      return true;
+    }
     this._targetLocked = true;
     logger.info({ fileKey: this._activeFileKey }, 'Target locked');
     return true;
@@ -1382,6 +1414,12 @@ export class FigmaWebSocketServer extends EventEmitter {
    * whose plugin isn't open, so its commands can't fall through to another file.
    */
   holdPin(fileKey: string, fileName: string | null = null): void {
+    const clientId = currentClientId();
+    if (clientId) {
+      this.setClientPin(clientId, fileKey, fileName);
+      logger.info({ fileKey, fileName, clientId }, 'Client pinned a file that is not connected — its commands are held');
+      return;
+    }
     this._heldPin = { fileKey, fileName };
     this._activeFileKey = null;
     this._targetLocked = false;
@@ -1390,11 +1428,15 @@ export class FigmaWebSocketServer extends EventEmitter {
 
   /** The pinned file that isn't connected, if commands are being held for it. */
   getHeldPin(): { fileKey: string; fileName: string | null } | null {
+    const pin = this.clientPin();
+    if (pin) return this.isOpen(pin.fileKey) ? null : { fileKey: pin.fileKey, fileName: pin.fileName };
     return this._heldPin ? { ...this._heldPin } : null;
   }
 
   /** Release the target lock; the active file resumes following user activity. */
   unlockTarget(): void {
+    const clientId = currentClientId();
+    if (clientId && this.clientPins.delete(clientId)) return;
     if (this._heldPin) {
       this._heldPin = null;
       for (const [fk, c] of this.clients) {
@@ -1405,9 +1447,36 @@ export class FigmaWebSocketServer extends EventEmitter {
     logger.info({ fileKey: this._activeFileKey }, 'Target unlocked');
   }
 
-  /** Whether the active file is currently pinned. */
+  /** Whether the caller's target is pinned (its own pin, or the shared lock). */
   isTargetLocked(): boolean {
-    return this._targetLocked;
+    return this.clientPin() ? true : this._targetLocked;
+  }
+
+  /** The caller's own pin, if its client has one. */
+  private clientPin(): { fileKey: string; fileName: string | null } | null {
+    const clientId = currentClientId();
+    if (!clientId) return null;
+    const pin = this.clientPins.get(clientId);
+    if (!pin) return null;
+    pin.usedAt = Date.now();
+    return pin;
+  }
+
+  private setClientPin(clientId: string, fileKey: string, fileName: string | null): void {
+    const cutoff = Date.now() - 7 * 24 * 3600 * 1000;
+    for (const [id, p] of this.clientPins) if (p.usedAt < cutoff) this.clientPins.delete(id);
+    this.clientPins.set(clientId, { fileKey, fileName, usedAt: Date.now() });
+  }
+
+  private isOpen(fileKey: string): boolean {
+    const c = this.clients.get(fileKey);
+    return !!c && c.ws.readyState === WebSocket.OPEN;
+  }
+
+  /** The file the current caller targets: its own pin, else the shared active file. */
+  private get target(): string | null {
+    const pin = this.clientPin();
+    return pin ? pin.fileKey : this._activeFileKey;
   }
 
   /**
@@ -1415,8 +1484,8 @@ export class FigmaWebSocketServer extends EventEmitter {
    * Returns 'figma' if no file is connected or editorType wasn't reported.
    */
   getEditorType(): 'figma' | 'figjam' | 'dev' | 'slides' {
-    if (!this._activeFileKey) return 'figma';
-    const client = this.clients.get(this._activeFileKey);
+    if (!this.target) return 'figma';
+    const client = this.clients.get(this.target);
     return client?.fileInfo?.editorType || 'figma';
   }
 

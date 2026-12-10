@@ -233,11 +233,11 @@ export class WebSocketConnector implements IFigmaConnector {
     return this.wsServer.sendCommand('GET_ANNOTATION_CATEGORIES', {}, 5000);
   }
 
-  async deepGetComponent(nodeId: string, depth?: number, options?: { exportSvg?: boolean; exportImages?: boolean }): Promise<any> {
+  async deepGetComponent(nodeId: string, depth?: number, options?: { exportSvg?: boolean; exportImages?: boolean; fileKey?: string }): Promise<any> {
     const unlimited = typeof depth === "number" && depth <= 0;
     const sentDepth = (depth === undefined || depth === null) ? 10 : depth;
     const exportSvg = options?.exportSvg !== false;
-    return this.wsServer.sendCommand('DEEP_GET_COMPONENT', { nodeId, depth: sentDepth, exportSvg, exportImages: !!options?.exportImages }, unlimited || options?.exportImages ? 55000 : 30000); // MCP clients give up at 60s: fail with a message before that
+    return this.wsServer.sendCommand('DEEP_GET_COMPONENT', { nodeId, depth: sentDepth, exportSvg, exportImages: !!options?.exportImages }, unlimited || options?.exportImages ? 55000 : 30000, options?.fileKey); // MCP clients give up at 60s: fail with a message before that
   }
 
   async analyzeComponentSet(nodeId: string): Promise<any> {

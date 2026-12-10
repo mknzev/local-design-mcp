@@ -12,6 +12,8 @@
 
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, resolve as resolvePath } from "node:path";
 import { createChildLogger } from "./logger.js";
 import { collectWebHints, compactDeepTree, countImageFills, writeDeepAssets } from "./deep-export.js";
 import { deepTreeToSpec, SPEC_LEGEND } from "./deep-spec.js";
@@ -70,13 +72,21 @@ export function registerDeepComponentTools(
 					(v) => (v === "false" ? false : v === "true" ? true : v),
 					z.boolean().optional().default(false),
 				).describe('format "spec" only: prefix every line with the layer id (#id), to target children in later calls (e.g. one icon at a time). Icons that were not exported always carry their id as svg?#id.'),
+				fileKey: z
+					.string()
+					.optional()
+					.describe("Read from this connected file instead of the active one (see figma_list_open_files). Use it when several files are open, e.g. from parallel sessions."),
+				outFile: z
+					.string()
+					.optional()
+					.describe('Local Mode only: write the result to this file (absolute path, folders created) and return a short summary instead of the body. With format "spec" the file is plain text (legend, the spec, tokens, icon markup) that an agent or developer without Figma access can read — put it in the repo or worktree next to the task.'),
 				compact: z.preprocess(
 					(v) => (v === "false" ? false : v === "true" ? true : v),
 					z.boolean().optional().default(true),
 				).describe("Drop nulls, empty objects and Figma defaults (visible: true, blendMode: NORMAL, opacity: 1) and round float noise (default: true)."),
 			}),
 		},
-		async ({ nodeId, depth = 10, css = false, exportSvg = true, assetsDir, compact = true, format = "json", ids = false }) => {
+		async ({ nodeId, depth = 10, css = false, exportSvg = true, assetsDir, compact = true, format = "json", ids = false, fileKey, outFile }) => {
 			try {
 				// depth <= 0 => unlimited (no clamp); positive values pass through as-is.
 				const unlimited = depth <= 0;
@@ -86,11 +96,14 @@ export function registerDeepComponentTools(
 					: effectiveDepth;
 				logger.info({ nodeId, depth: depthLabel }, "Deep component extraction");
 
+				if (outFile && options.isRemoteMode) {
+					throw new Error("outFile writes a file and is a Local Mode option — Cloud Mode has no filesystem.");
+				}
 				if (assetsDir && options.isRemoteMode) {
 					throw new Error("assetsDir writes files and is a Local Mode option — Cloud Mode has no filesystem. Omit it; SVG stays inline in `svg`.");
 				}
 				const connector = await getDesktopConnector();
-				const result = await connector.deepGetComponent(nodeId, effectiveDepth, { exportSvg, exportImages: !!assetsDir });
+				const result = await connector.deepGetComponent(nodeId, effectiveDepth, { exportSvg, exportImages: !!assetsDir, fileKey });
 
 				if (!result || result.success === false) {
 					throw new Error(result?.error || "Failed to extract component");
@@ -112,6 +125,23 @@ export function registerDeepComponentTools(
 						svgNote(data, "(200 per call)."),
 						data._svgDeduped ? `${data._svgDeduped} repeated icon(s) share the markup of the first identical one.` : null,
 					].filter(Boolean);
+					if (outFile) {
+						const text = specFileText({ nodeId, spec, tokens, svgs, webHints, notes });
+						const written = writeOutFile(outFile, text);
+						return {
+							content: [{
+								type: "text" as const,
+								text: JSON.stringify({
+									nodeId,
+									outFile: written,
+									layers: spec.split("\n").length,
+									sizeKB: Math.round(Buffer.byteLength(text) / 1024),
+									...(notes.length ? { notes } : {}),
+									next: "Read the file (or hand its path to whoever writes the code); it holds the legend, the spec, token values and icon markup.",
+								}),
+							}],
+						};
+					}
 					return {
 						content: [{
 							type: "text" as const,
@@ -145,6 +175,7 @@ while (queue.length && Object.keys(out).length < 40) {
 }
 return out;`,
 						30000,
+						fileKey,
 					);
 					const v = r && typeof r === "object" && "result" in r ? r.result : r;
 					if (v && typeof v === "object" && !v.error) cssByNode = v;
@@ -181,6 +212,15 @@ return out;`,
 					},
 				};
 
+				if (outFile) {
+					const written = writeOutFile(outFile, JSON.stringify(response, null, 1));
+					return {
+						content: [{
+							type: "text" as const,
+							text: JSON.stringify({ nodeId, outFile: written, sizeKB, note: response.metadata.note }),
+						}],
+					};
+				}
 				return {
 					content: [
 						{
@@ -274,4 +314,39 @@ return out;`,
 			}
 		},
 	);
+}
+
+/** Plain-text spec file: readable without Figma or JSON tooling. */
+export function specFileText(p: {
+	nodeId: string;
+	spec: string;
+	tokens: Record<string, unknown>;
+	svgs: Record<string, string>;
+	webHints: unknown[];
+	notes: unknown[];
+}): string {
+	const parts = [
+		`# Figma spec · node ${p.nodeId}`,
+		"",
+		"## How to read",
+		SPEC_LEGEND,
+		"",
+		"## Layers",
+		p.spec,
+	];
+	const tokens = Object.entries(p.tokens);
+	if (tokens.length) parts.push("", "## Token values", ...tokens.map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`));
+	const svgs = Object.entries(p.svgs);
+	if (svgs.length) parts.push("", "## Icons (svg#id)", ...svgs.map(([k, v]) => `${k}: ${v}`));
+	if (p.webHints.length) parts.push("", "## Web hints", ...p.webHints.map((h) => `- ${typeof h === "string" ? h : JSON.stringify(h)}`));
+	if (p.notes.length) parts.push("", "## Notes", ...p.notes.map((n) => `- ${n}`));
+	return parts.join("\n") + "\n";
+}
+
+function writeOutFile(path: string, text: string): string {
+	if (!isAbsolute(path)) throw new Error(`outFile must be an absolute path, got "${path}".`);
+	const full = resolvePath(path);
+	mkdirSync(dirname(full), { recursive: true });
+	writeFileSync(full, text);
+	return full;
 }

@@ -623,12 +623,14 @@ export function registerCompareRenderTool(server: McpServer, getDesktopConnector
 			threshold: z.number().min(1).max(255).optional().default(24).describe("Per-pixel difference (0–255 average of RGB) that counts as 'differs' and marks hotspot cells (default 24)."),
 			outDir: z.string().optional().describe("Where to write the images (default: a new folder in the system temp dir)."),
 			fileKey: z.string().optional().describe("Run against this connected file (see figma_list_open_files) instead of the active one. Use it when several files are connected."),
+			ignore: z.array(z.string()).max(100).optional().describe("Known, accepted differences to leave out: Figma layer ids or exact layer names (their children too), or CSS selector fragments of page elements. Their area is excluded from the pixel diff and they get no todo items. Pass the same list every round."),
+			ignoreText: z.boolean().optional().describe("Layout check for pages whose data differ from the mockup (other names, numbers, row texts): text areas are excluded from the pixel diff, and text content, text widths and sizes that follow their content (text layers, hug boxes) are not reported. Fonts, colours, spacing, positions and fixed sizes are still checked."),
 			detail: z.enum(["todo", "full"]).optional().default("todo").describe('"todo" (default): verdict, the fix list, scores and image paths — a few hundred tokens. "full": also every hotspot with Figma values, the matched element and its issues, plus the side-by-side image inline. Use full only when a todo item is unclear.'),
 			image: z.boolean().optional().describe("Attach side.png (Figma | page | diff) to the result. Default: only with detail \"full\". The files are always written to outDir."),
 			atTime: z.union([z.number().min(0), z.array(z.number().min(0)).min(1).max(12)]).optional().describe("Animation check: moment(s) in seconds since load, e.g. [0, 0.2, 0.5, 1]. Figma's frame comes from its Motion timeline (exported as a GIF), the page is paused with every CSS/Web animation seeked to the same time. Returns a per-moment diff and which animated layers drift, with their Figma animation (preset, duration, delay, easing). JS-driven (requestAnimationFrame) animation cannot be seeked."),
 			}),
 		},
-		async ({ nodeId, url, scale = 1, waitMs = 500, threshold = 24, outDir, atTime, fileKey, detail = "todo", image }) => {
+		async ({ nodeId, url, scale = 1, waitMs = 500, threshold = 24, outDir, atTime, fileKey, detail = "todo", image, ignore, ignoreText = false }) => {
 			try {
 				const chrome = findChrome();
 				if (!chrome) throw new Error("No Chrome, Chromium, Edge or Brave found. Install one, or set FIGMA_COMPARE_CHROME to the browser binary.");
@@ -657,13 +659,14 @@ export function registerCompareRenderTool(server: McpServer, getDesktopConnector
 				const got = page.image;
 				// Hotspots are picked against child layers; the frame itself is the background fallback
 				const childLayers = info.layers.filter((l: Layer) => l.depth > 0);
-				const res = compareImages(ref, got, { scale, threshold, layers: childLayers });
+				const skip = ignoreRules(info.layers, page.elements, ignore ?? [], ignoreText);
+				const res = compareImages(ref, skip.boxes.length ? maskBoxes(ref, got, skip.boxes, scale) : got, { scale, threshold, layers: childLayers });
 				const elements = [{ i: -1, selector: "body", tag: "body", x: 0, y: 0, w: width, h: height, depth: 0, style: page.bodyStyle }, ...page.elements].filter((e) => e.style);
 				const audit = auditPairs(info.layers, elements as any);
 				for (const h of res.hotspots) diagnoseHotspot(h as any, info.layers, elements as any, audit);
 				scanLayers(audit, info.layers, layerDiffs(res, info.layers, scale), res.hotspots as any);
 				const global = globalFindings(info.layers, page.elements, page.consoleErrors, page.failedRequests);
-				const todo = buildTodo(global, res.hotspots as any, 12, audit, info.layers);
+				const todo = buildTodo(global, res.hotspots as any, 12, audit, info.layers, skip.keep);
 				const side = sideBySide(ref, got, res.diff);
 				fs.writeFileSync(path.join(dir, "figma.png"), encodePng(ref));
 				fs.writeFileSync(path.join(dir, "render.png"), encodePng(got));
@@ -688,6 +691,7 @@ export function registerCompareRenderTool(server: McpServer, getDesktopConnector
 									verdict,
 									todo,
 									...(motion ? { motion: { todo: motion.todo, frames: motion.frames.map((f: any) => ({ t: f.t, meanDiff: f.meanDiff })), sheet: path.join(dir, motion.sheet) } } : {}),
+									...(skip.summary ? { ignored: skip.summary } : {}),
 									meanDiff: report.meanDiff,
 									differingPixelsPct: report.differingPixelsPct,
 									size: `${width}x${height}@${scale}x`,
@@ -730,4 +734,71 @@ export function registerCompareRenderTool(server: McpServer, getDesktopConnector
 			}
 		},
 	);
+}
+
+type Box = { x: number; y: number; w: number; h: number };
+
+/**
+ * What to leave out of a comparison: listed layers (by id or exact name, with
+ * their descendants), listed selector fragments, and with ignoreText the text
+ * areas of both sides. Returns the boxes to blank in the pixel diff and the
+ * filter for todo items.
+ */
+export function ignoreRules(layers: Layer[], elements: Array<{ selector: string; x: number; y: number; w: number; h: number; text?: string; textBox?: Box }>, entries: string[], ignoreText: boolean): { boxes: Box[]; keep?: (issue: string, layerId?: string) => boolean; summary?: string } {
+	const ids = new Set<string>();
+	for (const l of layers) if (l.depth > 0 && (entries.includes(l.id) || entries.includes(l.name))) ids.add(l.id);
+	for (let grew = ids.size > 0; grew;) {
+		grew = false;
+		for (const l of layers) if (l.parent && ids.has(l.parent) && !ids.has(l.id)) { ids.add(l.id); grew = true; }
+	}
+	const selectors = entries.filter((e) => !layers.some((l) => l.id === e || l.name === e));
+	const names = new Set(layers.filter((l) => ids.has(l.id)).map((l) => l.name));
+	const byId = new Map(layers.map((l) => [l.id, l]));
+	const matchesSelector = (sel: string) => selectors.some((f) => sel.includes(f));
+
+	const boxes: Box[] = layers.filter((l) => ids.has(l.id) && l.w > 0 && l.h > 0).map((l) => ({ x: l.x, y: l.y, w: l.w, h: l.h }));
+	for (const e of elements) if (selectors.length && matchesSelector(e.selector)) boxes.push({ x: e.x, y: e.y, w: e.w, h: e.h });
+	if (ignoreText) {
+		for (const l of layers) if (l.type === "TEXT" && l.w > 0 && l.h > 0) boxes.push({ x: l.x, y: l.y, w: l.w, h: l.h });
+		for (const e of elements) if (e.text && e.textBox) boxes.push(e.textBox);
+	}
+	if (!ids.size && !selectors.length && !ignoreText) return { boxes };
+
+	const keep = (issue: string, layerId?: string): boolean => {
+		if (layerId && ids.has(layerId)) return false;
+		const named = /Figma «([^»]+)»/.exec(issue)?.[1];
+		if (named && names.has(named)) return false;
+		if (selectors.length) for (const m of issue.matchAll(/`([^`]+)`/g)) if (matchesSelector(m[1])) return false;
+		if (ignoreText) {
+			if (/^(Text differs|Text width)/.test(issue)) return false;
+			const l = layerId ? byId.get(layerId) : undefined;
+			if (/^(Size|Text box height|width on|height on)/.test(issue.replace(/^\[[^\]]*\] /, ""))) {
+				if (l?.type === "TEXT") return false;
+				const sz = l?.props?.sizing;
+				if (sz && (sz.w === "HUG" || sz.h === "HUG")) return false;
+			}
+		}
+		return true;
+	};
+	const parts = [
+		ids.size ? `${ids.size} layer(s)` : null,
+		selectors.length ? `elements matching ${selectors.map((x) => `«${x}»`).join(", ")}` : null,
+		ignoreText ? "text content and content-sized boxes" : null,
+	].filter(Boolean);
+	return { boxes, keep, summary: `Left out of the diff and the todo: ${parts.join("; ")}.` };
+}
+
+/** A copy of `got` with each box replaced by the reference pixels, so it adds nothing to the diff. */
+export function maskBoxes(ref: Rgba, got: Rgba, boxes: Box[], scale: number): Rgba {
+	const out = { width: got.width, height: got.height, data: new Uint8Array(got.data) };
+	const w = Math.min(ref.width, got.width), h = Math.min(ref.height, got.height);
+	for (const b of boxes) {
+		const x0 = Math.max(0, Math.floor(b.x * scale)), y0 = Math.max(0, Math.floor(b.y * scale));
+		const x1 = Math.min(w, Math.ceil((b.x + b.w) * scale)), y1 = Math.min(h, Math.ceil((b.y + b.h) * scale));
+		for (let y = y0; y < y1; y++) {
+			const rs = (y * ref.width + x0) * 4, gs = (y * got.width + x0) * 4;
+			out.data.set(ref.data.subarray(rs, rs + (x1 - x0) * 4), gs);
+		}
+	}
+	return out;
 }

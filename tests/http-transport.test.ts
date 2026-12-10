@@ -13,6 +13,7 @@ import { Client as V2Client, StreamableHTTPClientTransport as V2HttpTransport } 
 import { SkillsClient } from "@modelcontextprotocol/client/ext/skills";
 import { ChallengeCache, httpProof, parseHttpPort, rejectReason, startLocalHttpTransport, type LocalHttpHandle } from "../src/core/http-transport";
 import { MCP_NAME, withToolIdentity } from "../src/core/identity";
+import { currentClientId } from "../src/core/request-context";
 import { applyToolAnnotations } from "../src/core/tool-annotations";
 
 describe("parseHttpPort", () => {
@@ -70,6 +71,10 @@ describe("startLocalHttpTransport", () => {
 		created++;
 		const server = new IdentifiedMcpServer({ name: "t", version: "0" });
 		server.registerTool("ping", { description: "test" }, async () => ({ content: [{ type: "text", text: "pong" }] }));
+		server.registerTool("whoami", { description: "test" }, async () => {
+			await new Promise((r) => setTimeout(r, 5));
+			return { content: [{ type: "text", text: currentClientId() ?? "none" }] };
+		});
 		server.registerTool("figma_get_status", { description: "status" }, async () => ({
 			content: [{ type: "text", text: JSON.stringify({ connected: false }) }],
 		}));
@@ -106,7 +111,7 @@ describe("startLocalHttpTransport", () => {
 
 		const r = await a.client.callTool({ name: "ping", arguments: {} });
 		expect((r.content as any)[0].text).toBe("pong");
-		expect((await b.client.listTools()).tools.map((t) => t.name)).toEqual(["ping", "figma_get_status"]);
+		expect((await b.client.listTools()).tools.map((t) => t.name)).toEqual(["ping", "whoami", "figma_get_status"]);
 
 		await a.transport.terminateSession();
 		await new Promise((r) => setTimeout(r, 50));
@@ -165,6 +170,17 @@ describe("startLocalHttpTransport", () => {
 		const ok = await connect(endpoint.url, { Authorization: "Bearer s3cret" });
 		expect(endpoint.sessionCount()).toBe(1);
 		await ok.client.close();
+	});
+
+	it("tool handlers see the caller's x-figma-client id", async () => {
+		endpoint = await startLocalHttpTransport({ port: 0, createServer });
+		const one = await connect(endpoint.url, { "x-figma-client": "session-one-1234" });
+		const two = await connect(endpoint.url, { "x-figma-client": "session-two-5678" });
+		const anon = await connect(endpoint.url);
+		const text = async (c: any) => ((await c.client.callTool({ name: "whoami", arguments: {} })).content as any)[0].text;
+		const [a, b, n] = await Promise.all([text(one), text(two), text(anon)]);
+		expect([a, b, n]).toEqual(["session-one-1234", "session-two-5678", "none"]);
+		for (const c of [one, two, anon]) await c.client.close();
 	});
 
 	it("fails to start with EADDRINUSE when the port is taken", async () => {

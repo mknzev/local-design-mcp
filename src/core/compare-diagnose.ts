@@ -880,7 +880,10 @@ const PRIORITY: Array<[RegExp, number]> = [
 const rank = (issue: string) => PRIORITY.find(([re]) => re.test(issue))?.[1] ?? 8;
 
 /** Ordered, de-duplicated instructions: global findings, then audit + hotspots by importance. */
-export function buildTodo(global: string[], spots: DiagHotspot[], max = 12, audit?: Audit, layers: DiagLayer[] = []): string[] {
+/** Return false to leave an issue out of the todo (known, accepted differences). */
+export type TodoFilter = (issue: string, layerId?: string) => boolean;
+
+export function buildTodo(global: string[], spots: DiagHotspot[], max = 12, audit?: Audit, layers: DiagLayer[] = [], keep?: TodoFilter): string[] {
 	const out: string[] = [...new Set(global)];
 	const fontIssue = global.some((g) => g.startsWith("Fonts:"));
 	const items: Array<{ line: string; r: number; order: number; key: string; n: number; label: string; issue: string }> = [];
@@ -890,8 +893,9 @@ export function buildTodo(global: string[], spots: DiagHotspot[], max = 12, audi
 		const m = /^([a-z0-9-]+)(?:#[\w-]+)?((?:\.[\w-]+)?)/i.exec(seg);
 		return m ? m[1] + m[2] : seg;
 	}).join(" > ") + "`");
-	const add = (labelIn: string, issue: string) => {
+	const add = (labelIn: string, issue: string, layerId?: string) => {
 		let label = labelIn;
+		if (keep && !keep(issue, layerId)) return;
 		if (fontIssue && issue.startsWith("Font fallback")) return;
 		if (seen.has(issue)) return;
 		seen.add(issue);
@@ -904,9 +908,9 @@ export function buildTodo(global: string[], spots: DiagHotspot[], max = 12, audi
 	for (const g of audit?.layout || []) add("", g);
 	if (audit) for (const [id, list] of audit.issues) {
 		const p = audit.pairs.get(id), l = p?.layer ?? layers.find((x) => x.id === id);
-		for (const i of list) add((/^(Position|Size|padding)/.test(i) && p ? p.geo.name : l?.name) || "", i);
+		for (const i of list) add((/^(Position|Size|padding)/.test(i) && p ? p.geo.name : l?.name) || "", i, id);
 	}
-	for (const s of spots) if (!s.minor) for (const i of s.issues || []) add(s.layer?.name || "", i);
+	for (const s of spots) if (!s.minor) for (const i of s.issues || []) add(s.layer?.name || "", i, s.layer?.id);
 	// Text that is consistently a few % narrower/wider with matching settings = another font version: one note
 	const widths = items.filter((i) => i.issue.startsWith("Text width"));
 	if (widths.length) {

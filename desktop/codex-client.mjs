@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -7,6 +7,9 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
 const ORIGIN = 'http://127.0.0.1:9300';
+// One id per client process (one agent session): the server keeps a pinned
+// target file per id, so sessions pinning different files don't override each other.
+const CLIENT_ID = randomUUID();
 const IMPOSTOR = 'Port 9300 is held by a process that is not Figma MCP Desktop. Nothing was sent to it.';
 
 // The token never goes over the wire: each request carries a one-time HMAC proof,
@@ -33,6 +36,7 @@ const signedFetch = token => async (url, init = {}) => {
   const c = challenge();
   const headers = new Headers(init.headers);
   headers.set('Authorization', `FigmaHMAC ${c}.${proof(token, 'client', c).toString('hex')}`);
+  headers.set('x-figma-client', CLIENT_ID);
   const response = await fetch(url, { ...init, headers, redirect: 'error' });
   if (!matches(response.headers.get('x-figma-server-proof'), proof(token, 'server', c))) {
     await response.body?.cancel().catch(() => {});

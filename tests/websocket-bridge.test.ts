@@ -10,6 +10,7 @@
 import { FigmaWebSocketServer } from '../src/core/websocket-server';
 import { WebSocketConnector } from '../src/core/websocket-connector';
 import { WebSocket } from 'ws';
+import { requestContext } from '../src/core/request-context';
 
 jest.setTimeout(10000);
 
@@ -437,6 +438,59 @@ describe('FigmaWebSocketServer', () => {
       const message = await messagePromise;
       expect(message.type).toBe('VARIABLES_DATA');
       expect(message.data.variables).toEqual([]);
+    });
+  });
+
+  describe('per-client pins', () => {
+    const fileA = { fileKey: 'file-a', fileName: 'File A', currentPage: 'Page 1' };
+    const fileB = { fileKey: 'file-b', fileName: 'File B', currentPage: 'Page 1' };
+    const as = <T>(clientId: string, fn: () => T): T => requestContext.run({ clientId }, fn);
+    const firstMethod = (ws: WebSocket) => new Promise<string>((r) => ws.once('message', (m) => r(JSON.parse(String(m)).method)));
+
+    test('two clients pin different files without moving each other or the shared target', async () => {
+      server = new FigmaWebSocketServer({ port: TEST_PORT });
+      await server.start();
+      const a = await connectClient(server, TEST_PORT, fileA);
+      const b = await connectClient(server, TEST_PORT, fileB);
+      clients.push(a, b);
+      server.setActiveFile('file-b');
+
+      expect(as('session-one', () => server.setActiveFile('file-a', true))).toBe(true);
+      expect(as('session-two', () => server.setActiveFile('file-b', true))).toBe(true);
+
+      expect(as('session-one', () => server.getActiveFileKey())).toBe('file-a');
+      expect(as('session-one', () => server.isTargetLocked())).toBe(true);
+      expect(as('session-one', () => server.getConnectedFileInfo()?.fileName)).toBe('File A');
+      expect(as('session-two', () => server.getActiveFileKey())).toBe('file-b');
+      // Callers without an id (stdio) keep the shared, unlocked target
+      expect(server.getActiveFileKey()).toBe('file-b');
+      expect(server.isTargetLocked()).toBe(false);
+
+      // Commands without a fileKey go to the caller's own pin
+      const gotA = firstMethod(a);
+      as('session-one', () => server.sendCommand('PING_A', {}, 200)).catch(() => {});
+      expect(await gotA).toBe('PING_A');
+      const gotB = firstMethod(b);
+      as('session-two', () => server.sendCommand('PING_B', {}, 200)).catch(() => {});
+      expect(await gotB).toBe('PING_B');
+    });
+
+    test('a client pin on a file that is not open holds that client only; unlock releases it', async () => {
+      server = new FigmaWebSocketServer({ port: TEST_PORT });
+      await server.start();
+      const b = await connectClient(server, TEST_PORT, fileB);
+      clients.push(b);
+
+      as('session-one', () => server.holdPin('file-a', 'File A'));
+      await expect(as('session-one', () => server.sendCommand('X', {}, 200))).rejects.toThrow(/File A|file-a/);
+      expect(as('session-one', () => server.getHeldPin())?.fileKey).toBe('file-a');
+      // Others are not held
+      expect(server.getHeldPin()).toBeNull();
+      expect(as('session-two', () => server.getActiveFileKey())).toBe('file-b');
+
+      as('session-one', () => server.unlockTarget());
+      expect(as('session-one', () => server.getActiveFileKey())).toBe('file-b');
+      expect(as('session-one', () => server.isTargetLocked())).toBe(false);
     });
   });
 

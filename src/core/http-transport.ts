@@ -30,6 +30,7 @@
  * server proof before a client sends anything.
  */
 
+import { CLIENT_ID_HEADER, clientIdFromHeader, requestContext } from "./request-context.js";
 import {
 	createServer,
 	type IncomingMessage,
@@ -385,7 +386,8 @@ export async function startLocalHttpTransport(
 	};
 
 	const httpServer: Server = createServer((req, res) => {
-		handle(req, res).catch((err) => {
+		const clientId = clientIdFromHeader(req.headers[CLIENT_ID_HEADER]);
+		requestContext.run({ clientId }, () => handle(req, res)).catch((err) => {
 			logger.error({ err }, "HTTP MCP request failed");
 			sendError(res, 500, "Internal error");
 		});
