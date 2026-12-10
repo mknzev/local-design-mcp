@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Design System Health</title>
+	<style>
+		/* Base, buttons, toast and theme tokens: ../../shared/ui/theme.css */
+
+		/* Overall score banner */
+		.overall-banner {
+			display: flex;
+			align-items: center;
+			gap: 12px;
+			padding: 10px 14px;
+			background: var(--app-surface);
+			border: 1px solid var(--app-border-2);
+			border-radius: var(--app-radius);
+			margin-bottom: 10px;
+			flex-shrink: 0;
+		}
+		.overall-score { font-size: 36px; font-weight: 700; line-height: 1; }
+		.overall-details { display: flex; flex-direction: column; gap: 2px; }
+		.overall-status { font-size: 15px; font-weight: 600; }
+		.overall-meta { font-size: 12px; color: var(--app-text-2); }
+
+		/* Gauge row */
+		.gauge-row {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 18px;
+			justify-content: center;
+			padding: 8px 0 12px;
+			border-bottom: 1px solid var(--app-border-2);
+			margin-bottom: 8px;
+			flex-shrink: 0;
+		}
+		.gauge-item { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 72px; }
+		.gauge-svg { width: 72px; height: 72px; }
+		.gauge-ring { fill: none; stroke-width: 6; stroke-linecap: round; }
+		.gauge-track { stroke: var(--app-surface-2); }
+		.gauge-fill { transition: stroke-dashoffset 0.5s ease; }
+		.gauge-score { font-size: 18px; font-weight: 700; font-family: var(--app-font); fill: currentColor; }
+		.gauge-label { font-size: 11px; color: var(--app-text-2); text-align: center; white-space: nowrap; }
+
+		/* Score colors (color for HTML, fill for SVG text) */
+		.score-good { color: var(--app-good); fill: var(--app-good); }
+		.score-needs-work { color: var(--app-warn); fill: var(--app-warn); }
+		.score-poor { color: var(--app-bad); fill: var(--app-bad); }
+		.stroke-good { stroke: var(--app-good); }
+		.stroke-needs-work { stroke: var(--app-warn); }
+		.stroke-poor { stroke: var(--app-bad); }
+
+		/* Scrollable area */
+		.content-scroll { flex: 1; overflow-y: auto; min-height: 0; }
+
+		/* Category sections */
+		.category {
+			margin-bottom: 8px;
+			background: var(--app-surface);
+			border: 1px solid var(--app-border-2);
+			border-radius: var(--app-radius);
+			overflow: hidden;
+		}
+		.category-header {
+			width: 100%;
+			padding: 10px 12px;
+			background: var(--app-surface-2);
+			border: none;
+			color: inherit;
+			font: inherit;
+			text-align: left;
+			cursor: pointer;
+			display: flex;
+			justify-content: space-between;
+			align-items: center;
+			user-select: none;
+		}
+		.category-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+		.category-name { font-weight: 600; font-size: 14px; color: var(--app-text); }
+		.category-meta { font-size: 12px; color: var(--app-text-2); }
+		.category-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+		.category-score { font-size: 14px; font-weight: 600; }
+		.category-toggle { color: var(--app-text-3); font-size: 10px; transition: transform 0.15s; }
+		.category.expanded .category-toggle { transform: rotate(90deg); }
+		.category-content { display: none; }
+		.category.expanded .category-content { display: block; overflow: auto; }
+
+		/* Findings list */
+		.findings-list { padding: 4px 0; }
+		.finding {
+			display: flex;
+			align-items: flex-start;
+			padding: 8px 12px;
+			gap: 8px;
+			border-bottom: 1px solid var(--app-border-2);
+		}
+		.finding:last-child { border-bottom: none; }
+		.finding.selected { background: color-mix(in srgb, var(--app-ring) 10%, transparent); }
+		.finding-select { margin-top: 3px; flex-shrink: 0; }
+		.finding-icon {
+			--tone: var(--app-text-2);
+			flex-shrink: 0;
+			width: 18px;
+			height: 18px;
+			display: flex;
+			align-items: center;
+			justify-content: center;
+			font-size: 12px;
+			border-radius: 50%;
+			margin-top: 1px;
+			background: color-mix(in srgb, var(--tone) 15%, transparent);
+			color: var(--tone);
+		}
+		.finding-icon.pass { --tone: var(--app-good); }
+		.finding-icon.warning { --tone: var(--app-warn); }
+		.finding-icon.fail { --tone: var(--app-bad); }
+		.finding-icon.info { --tone: var(--app-info); }
+		.finding-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+		.finding-label { font-size: 13px; font-weight: 500; color: var(--app-text); }
+		.finding-label[title] {
+			text-decoration: underline dotted;
+			text-decoration-color: var(--app-text-3);
+			text-underline-offset: 2px;
+			cursor: help;
+		}
+		.finding-details { font-size: 12px; color: var(--app-text-2); line-height: 1.4; overflow-wrap: anywhere; }
+		.finding-fix { font-size: 12px; color: var(--app-text-2); margin-top: 2px; }
+		.finding-fix strong { color: var(--app-text); font-weight: 600; }
+		.finding-actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+		.finding-score {
+			font-size: 13px;
+			font-weight: 600;
+			flex-shrink: 0;
+			min-width: 28px;
+			text-align: right;
+			margin-top: 1px;
+		}
+
+		/* Data availability notice */
+		.data-notice {
+			padding: 8px 12px;
+			background: color-mix(in srgb, var(--app-info) 10%, transparent);
+			border: 1px solid color-mix(in srgb, var(--app-info) 30%, transparent);
+			border-radius: var(--app-radius);
+			font-size: 12px;
+			color: var(--app-text);
+			margin-bottom: 8px;
+			flex-shrink: 0;
+		}
+
+		/* Summary section */
+		.summary-section {
+			margin-top: 4px;
+			padding: 10px 12px;
+			background: var(--app-surface);
+			border: 1px solid var(--app-border-2);
+			border-radius: var(--app-radius);
+		}
+		.summary-heading { font-size: 13px; font-weight: 600; color: var(--app-text); margin-bottom: 8px; }
+		.summary-list { list-style: none; padding: 0; }
+		.summary-item {
+			padding: 4px 0;
+			font-size: 13px;
+			color: var(--app-text);
+			display: flex;
+			align-items: baseline;
+			gap: 8px;
+		}
+		.summary-item::before {
+			content: "";
+			display: inline-block;
+			width: 5px;
+			height: 5px;
+			border-radius: 50%;
+			background: var(--app-text-3);
+			flex-shrink: 0;
+			position: relative;
+			top: -1px;
+		}
+
+		/* Finding examples (collapsible) */
+		.finding-examples { margin-top: 4px; }
+		.finding-examples summary { font-size: 11px; color: var(--app-text-2); cursor: pointer; user-select: none; }
+		.finding-examples summary:hover { color: var(--app-text); }
+		.examples-list { list-style: none; padding: 4px 0 0 8px; margin: 0; }
+		.examples-list li {
+			font-size: 11px;
+			color: var(--app-text-2);
+			padding: 1px 0;
+			overflow-wrap: anywhere;
+			display: flex;
+			gap: 6px;
+			align-items: baseline;
+		}
+
+		/* Location context */
+		.example-ctx { color: var(--app-text-3); font-style: italic; }
+	</style>
+</head>
+<body>
+	<div id="app">
+		<div class="loading">Analyzing design system...</div>
+	</div>
+	<script type="module" src="./mcp-app.ts"></script>
+</body>
+</html>
