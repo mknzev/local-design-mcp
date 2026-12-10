@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, watchFile } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -46,9 +47,22 @@ const signedFetch = token => async (url, init = {}) => {
 };
 
 // Connect for each call so Codex can discover the tools before the user starts the app.
-const catalog = JSON.parse(readFileSync(new URL('./tools.json', import.meta.url), 'utf8'));
-const server = new Server({ name: 'Figma MCP Desktop', version: '1.0.0' }, { capabilities: { tools: {} } });
+// The catalog is re-read when the app is updated, and the client is told the
+// tool list changed, so new parameters show up without restarting the agent.
+const catalogUrl = new URL('./tools.json', import.meta.url);
+const readCatalog = () => JSON.parse(readFileSync(catalogUrl, 'utf8'));
+let catalog = readCatalog();
+const server = new Server({ name: 'Figma MCP Desktop', version: '1.0.0' }, { capabilities: { tools: { listChanged: true } } });
 server.setRequestHandler(ListToolsRequestSchema, () => catalog);
+watchFile(fileURLToPath(catalogUrl), { interval: 5000, persistent: false }, (cur, prev) => {
+  if (!cur.mtimeMs || cur.mtimeMs === prev.mtimeMs) return;
+  try {
+    const next = readCatalog();
+    if (JSON.stringify(next) === JSON.stringify(catalog)) return;
+    catalog = next;
+    server.sendToolListChanged().catch(() => {});
+  } catch { /* mid-update: the next poll reads the finished file */ }
+});
 server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   const client = new Client({ name: 'figma-desktop-codex', version: '1.0.0' });
   let connected = false;
