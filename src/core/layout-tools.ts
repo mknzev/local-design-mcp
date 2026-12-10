@@ -148,7 +148,7 @@ for (const c of P.children || []) {
   if (c.positioning !== undefined) child.layoutPositioning = c.positioning;
   if (c.horizontalSizing !== undefined) child.layoutSizingHorizontal = c.horizontalSizing;
   if (c.verticalSizing !== undefined) child.layoutSizingVertical = c.verticalSizing;
-  const info = { nodeId: child.id, name: child.name };
+  const info = { nodeId: child.id, name: child.name, index: -1 };
   if (isGrid) Object.assign(info, { row: child.gridRowAnchorIndex, column: child.gridColumnAnchorIndex, rowSpan: child.gridRowSpan, columnSpan: child.gridColumnSpan });
   children.push(info);
 }
@@ -161,7 +161,10 @@ if (isStack) Object.assign(out, { gap: node.itemSpacing, wrap: node.layoutWrap =
 const css = (sizes) => sizes.map(t => t.type === 'FIXED' ? t.value + 'px' : t.type === 'HUG' ? 'auto' : (t.value === undefined ? 1 : t.value) + 'fr').join(' ');
 if (notes.length) out.notes = notes;
 if (node.layoutMode === 'GRID') out.grid = { columns: css(node.gridColumnSizes), rows: css(node.gridRowSizes), columnCount: node.gridColumnCount, rowCount: node.gridRowCount, columnGap: node.gridColumnGap, rowGap: node.gridRowGap, autoRows: node.gridAutoTracks === 'ROWS', autoFlow: node.gridItemsPositioning === 'ROW_AUTO_FLOW' };
-if (children.length) out.children = children;
+// Listed in layer order (the order on screen in auto layout), not the order passed in.
+// Indexes are read last: placing grid children can reorder layers.
+for (const c of children) c.index = node.children.findIndex(k => k.id === c.nodeId);
+if (children.length) out.children = children.sort((a, b) => a.index - b.index);
 return out;
 `;
 
@@ -180,7 +183,7 @@ export function registerLayoutTools(
 		"figma_set_layout",
 		{
 			description:
-				"Set a frame's auto layout or grid layout in one call, and place its children. Auto layout: mode HORIZONTAL or VERTICAL, gap, padding, primaryAlign (MIN, CENTER, MAX, SPACE_BETWEEN, SPACE_EVENLY, SPACE_AROUND), counterAlign, wrap with counterAxisGap and alignContent, and sizing (FIXED, HUG, FILL). Grid: mode GRID with tracks written CSS-style (grid.columns: '240px 1fr 1fr', 'repeat(3, 1fr)', 'auto 1fr', or a count), gaps, autoRows, autoFlow, and per-child row, column, spans and alignment. Only the fields you pass change. Returns the resulting layout, with grid tracks as CSS. Requires Desktop Bridge.",
+				"Set a frame's auto layout or grid layout in one call, and place its children. Auto layout: mode HORIZONTAL or VERTICAL, gap, padding, primaryAlign (MIN, CENTER, MAX, SPACE_BETWEEN, SPACE_EVENLY, SPACE_AROUND), counterAlign, wrap with counterAxisGap and alignContent, and sizing (FIXED, HUG, FILL). Grid: mode GRID with tracks written CSS-style (grid.columns: '240px 1fr 1fr', 'repeat(3, 1fr)', 'auto 1fr', or a count), gaps, autoRows, autoFlow, and per-child row, column, spans and alignment. Only the fields you pass change; children sets each child's options but doesn't reorder layers. Returns the resulting layout, with grid tracks as CSS. Requires Desktop Bridge.",
 			inputSchema: z.object({
 				nodeId: z.string().describe("Frame, component or instance to lay out"),
 				mode: z.enum(["NONE", "HORIZONTAL", "VERTICAL", "GRID"]).optional(),
@@ -268,7 +271,7 @@ export function registerLayoutTools(
 						z.object({
 							nodeId: z
 								.string()
-								.describe("A child, or a node to move into this frame"),
+								.describe("A child, or a node to move into this frame (added at the end)"),
 							row: z
 								.number()
 								.int()

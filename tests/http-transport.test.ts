@@ -8,9 +8,10 @@ import { loadSkills } from "@modelcontextprotocol/server/ext/skills/node";
 import type { SkillCatalog } from "@modelcontextprotocol/server/ext/skills";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { randomBytes } from "node:crypto";
 import { Client as V2Client, StreamableHTTPClientTransport as V2HttpTransport } from "@modelcontextprotocol/client";
 import { SkillsClient } from "@modelcontextprotocol/client/ext/skills";
-import { parseHttpPort, rejectReason, startLocalHttpTransport, type LocalHttpHandle } from "../src/core/http-transport";
+import { ChallengeCache, httpProof, parseHttpPort, rejectReason, startLocalHttpTransport, type LocalHttpHandle } from "../src/core/http-transport";
 import { MCP_NAME, withToolIdentity } from "../src/core/identity";
 import { applyToolAnnotations } from "../src/core/tool-annotations";
 
@@ -44,6 +45,17 @@ describe("rejectReason", () => {
 		expect(rejectReason(ok, 3845, "s3cret")?.status).toBe(401);
 		expect(rejectReason({ ...ok, authorization: "Bearer nope" }, 3845, "s3cret")?.status).toBe(401);
 		expect(rejectReason({ ...ok, authorization: "Bearer s3cret" }, 3845, "s3cret")).toBeNull();
+	});
+	it("accepts a fresh HMAC proof once and refuses stale, forged or swapped proofs", () => {
+		const challenge = `${Date.now()}.${randomBytes(16).toString("hex")}`;
+		const auth = (c: string, proof: string) => ({ ...ok, authorization: `FigmaHMAC ${c}.${proof}` });
+		const cache = new ChallengeCache();
+		expect(rejectReason(auth(challenge, httpProof("s3cret", "server", challenge)), 3845, "s3cret", cache)?.status).toBe(401);
+		expect(rejectReason(auth(challenge, httpProof("other", "client", challenge)), 3845, "s3cret", cache)?.status).toBe(401);
+		expect(rejectReason(auth(challenge, httpProof("s3cret", "client", challenge)), 3845, "s3cret", cache)).toBeNull();
+		expect(rejectReason(auth(challenge, httpProof("s3cret", "client", challenge)), 3845, "s3cret", cache)?.status).toBe(401);
+		const stale = `${Date.now() - 60_000}.${randomBytes(16).toString("hex")}`;
+		expect(rejectReason(auth(stale, httpProof("s3cret", "client", stale)), 3845, "s3cret", cache)?.status).toBe(401);
 	});
 });
 
@@ -167,5 +179,51 @@ describe("startLocalHttpTransport", () => {
 		expect(endpoint.sessionCount()).toBe(0);
 		endpoint = null;
 		await a.client.close();
+	});
+});
+
+describe("HMAC authentication over HTTP", () => {
+	let endpoint: LocalHttpHandle | null = null;
+	afterEach(async () => {
+		await endpoint?.close();
+		endpoint = null;
+	});
+
+	it("proves the server identity and signs each response", async () => {
+		const token = randomBytes(32).toString("hex");
+		endpoint = await startLocalHttpTransport({
+			port: 0,
+			token,
+			createServer: () => {
+				const server = new McpServer({ name: "t", version: "0" });
+				server.registerTool("ping", { description: "test" }, async () => ({ content: [{ type: "text", text: "pong" }] }));
+				return server;
+			},
+		});
+		const origin = `http://127.0.0.1:${endpoint.port}`;
+		const c = () => `${Date.now()}.${randomBytes(16).toString("hex")}`;
+
+		const challenge = c();
+		const identity = await fetch(`${origin}/identity?challenge=${challenge}`);
+		expect(await identity.json()).toEqual({ proof: httpProof(token, "server", challenge) });
+		expect((await fetch(`${origin}/identity?challenge=nope`)).status).toBe(400);
+
+		const proofs: boolean[] = [];
+		const signed = async (url: string | URL, init: RequestInit = {}) => {
+			const ch = c();
+			const headers = new Headers(init.headers);
+			headers.set("Authorization", `FigmaHMAC ${ch}.${httpProof(token, "client", ch)}`);
+			const response = await fetch(url, { ...init, headers });
+			proofs.push(response.headers.get("x-figma-server-proof") === httpProof(token, "server", ch));
+			return response;
+		};
+		const transport = new StreamableHTTPClientTransport(new URL(endpoint.url), { fetch: signed });
+		const client = new Client({ name: "c", version: "0" });
+		await client.connect(transport);
+		const result = await client.callTool({ name: "ping", arguments: {} });
+		expect(result.content).toEqual([{ type: "text", text: "pong" }]);
+		await client.close();
+		expect(proofs.length).toBeGreaterThan(1);
+		expect(proofs.every(Boolean)).toBe(true);
 	});
 });

@@ -421,6 +421,28 @@ const hasModeValue = (
 	Object.prototype.hasOwnProperty.call(valuesByMode, modeId) &&
 	valuesByMode[modeId] !== undefined;
 
+/**
+ * The REST API gives nodes at the depth limit `children: []` whether or not
+ * they have children, so a frame with 8 layers looked empty. Mark those nodes
+ * `childrenNotLoaded: true` instead of passing on an empty list. Depth counts
+ * from the document for the file tree and from each node for getNodes.
+ */
+function markRestDepthLimits(fileData: any, nodesData: any, documentDepth?: number, nodeDepth?: number): void {
+	const mark = (node: any, level: number, limit: number) => {
+		if (!node || !Array.isArray(node.children)) return;
+		if (level >= limit && node.children.length === 0) {
+			delete node.children;
+			node.childrenNotLoaded = true;
+			return;
+		}
+		for (const child of node.children) mark(child, level + 1, limit);
+	};
+	if (documentDepth) mark(fileData?.document, 0, documentDepth);
+	if (nodesData?.nodes && nodeDepth) {
+		for (const entry of Object.values(nodesData.nodes) as any[]) mark(entry?.document, 0, nodeDepth);
+	}
+}
+
 function generateSummary(data: any): any {
 	const summary = {
 		fileKey: data.fileKey,
@@ -1062,7 +1084,7 @@ export function registerFigmaAPITools(
 		"figma_get_file_data",
 		{
 			description:
-				"Get full file structure and document tree. WARNING: Can consume large amounts of tokens. NOT recommended for component descriptions (use figma_get_component instead). Best for understanding file structure or finding component nodeIds. Start with verbosity='summary' and depth=1 for initial exploration.",
+				"Get full file structure and document tree. Nodes cut off by the depth limit come back with childrenNotLoaded: true instead of a children list; fetch them by nodeIds to see inside. WARNING: Can consume large amounts of tokens. NOT recommended for component descriptions (use figma_get_component instead). Best for understanding file structure or finding component nodeIds. Start with verbosity='summary' and depth=1 for initial exploration.",
 			inputSchema: z.object({
 				fileUrl: z
 					.string()
@@ -1146,6 +1168,8 @@ export function registerFigmaAPITools(
 					? await api.getNodes(fileKey, nodeIds, depth ? { depth } : undefined)
 					: null;
 
+				markRestDepthLimits(fileData, nodesData, wantsNodes ? 1 : depth, depth);
+
 				// Apply verbosity filtering to reduce payload size
 				const filterNode = (
 					node: any,
@@ -1164,6 +1188,7 @@ export function registerFigmaAPITools(
 									filterNode(child, level),
 								),
 							}),
+							...(node.childrenNotLoaded && { childrenNotLoaded: true }),
 						};
 					}
 
@@ -1234,6 +1259,7 @@ export function registerFigmaAPITools(
 								filterNode(child, level),
 							);
 						}
+						if (node.childrenNotLoaded) filtered.childrenNotLoaded = true;
 
 						return filtered;
 					}
@@ -4172,6 +4198,7 @@ export function registerFigmaAPITools(
 					: null;
 
 				// Filter to plugin-relevant properties only
+				markRestDepthLimits(fileData, nodesData, wantsNodes ? 1 : depth, depth);
 				const filterForPlugin = (node: any): any => {
 					if (!node) return node;
 
@@ -4221,6 +4248,7 @@ export function registerFigmaAPITools(
 					if (node.characters !== undefined)
 						result.characters = node.characters;
 
+					if (node.childrenNotLoaded) result.childrenNotLoaded = true;
 					// Recursively process children
 					if (node.children) {
 						result.children = node.children.map((child: any) =>
@@ -4283,6 +4311,7 @@ export function registerFigmaAPITools(
 								if (node.componentId) result.componentId = node.componentId;
 							}
 
+							if (node.childrenNotLoaded) result.childrenNotLoaded = true;
 							if (node.children) {
 								result.children = node.children.map(compressNode);
 							}
@@ -4353,11 +4382,17 @@ export function registerFigmaAPITools(
 					.optional()
 					.default(1)
 					.describe(
-						"Scale (default 1; capped at 1568px).",
+						"Scale (default 1; capped at 1568px unless savePath is set).",
+					),
+				savePath: z
+					.string()
+					.optional()
+					.describe(
+						"Local Mode only: write the export to this file (folders are created) at the exact requested scale, without the 1568px cap — e.g. a reference render to diff an implementation against pixel by pixel. The image is attached to the reply only if it fits under the cap.",
 					),
 			}),
 		},
-		async ({ nodeId, format, scale }) => {
+		async ({ nodeId, format, scale, savePath }) => {
 			try {
 				logger.info(
 					{ nodeId, format, scale },
@@ -4373,10 +4408,15 @@ export function registerFigmaAPITools(
 						{ transport: connector.getTransportType?.() || "unknown" },
 						"Screenshot via connector",
 					);
-					result = await connector.captureScreenshot(nodeId || "", {
-						format,
-						scale,
-					});
+					if (savePath && isRemoteMode) {
+						throw new Error(
+							"savePath writes a file and is a Local Mode option — Cloud Mode has no filesystem. Omit it to get the image inline.",
+						);
+					}
+					result = await connector.captureScreenshot(
+						nodeId || "",
+						savePath ? { format, scale, fullResolution: true } : { format, scale },
+					);
 					// Wrap in expected format only if connector returns raw data without a success flag
 					if (result && typeof result.success === "undefined" && result.image) {
 						result = { success: true, image: result };
@@ -4406,6 +4446,17 @@ export function registerFigmaAPITools(
 					"Screenshot captured via plugin",
 				);
 
+				let savedTo: string | undefined;
+				let attachImage = true;
+				if (savePath) {
+					savedTo = path.resolve(savePath);
+					fs.mkdirSync(path.dirname(savedTo), { recursive: true });
+					fs.writeFileSync(savedTo, Buffer.from(result.image.base64, "base64"));
+					const b = result.image.bounds;
+					const s = result.image.scale || scale || 1;
+					attachImage = !b || Math.max(b.width, b.height) * s <= 1568;
+				}
+
 				// Return as MCP image content type so Claude can actually see and analyze the image
 				return {
 					content: [
@@ -4422,16 +4473,19 @@ export function registerFigmaAPITools(
 								},
 								metadata: {
 									source: "plugin_export_async",
-									note: "Screenshot captured successfully. The image is included below for visual analysis. This shows the CURRENT plugin runtime state (guaranteed to reflect recent changes).",
+									note: attachImage
+										? "Screenshot captured successfully. The image is included below for visual analysis. This shows the CURRENT plugin runtime state (guaranteed to reflect recent changes)."
+										: `Screenshot saved to ${savedTo} at full resolution. It is larger than the 1568px vision limit, so it is not attached — open the file, or call again without savePath for a preview.`,
 									formatAdvice: result.image.formatAdvice || undefined,
 								},
+								...(savedTo ? { savedTo, imageAttached: attachImage } : {}),
 							}),
 						},
-						{
-							type: "image",
+						...(attachImage ? [{
+							type: "image" as const,
 							data: result.image.base64,
 							mimeType: mimeType,
-						},
+						}] : []),
 					],
 				};
 			} catch (error) {

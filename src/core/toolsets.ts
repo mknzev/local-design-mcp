@@ -22,6 +22,7 @@ export interface Toolset {
 
 export const CORE_TOOLS = [
 	"figma_get_status",
+	"figma_get_local_pairing_code",
 	"figma_diagnose",
 	"figma_list_open_files",
 	"figma_navigate",
@@ -126,8 +127,9 @@ export const TOOLSETS: Record<string, Toolset> = {
 		],
 	},
 	parity: {
-		description: "design↔code parity, code adherence and accessibility audits, DS health reports, library analytics",
+		description: "design↔code parity, rendered page vs Figma frame pixel diff, code adherence and accessibility audits, DS health reports, library analytics",
 		tools: [
+			"figma_compare_render",
 			"figma_check_library_parity",
 			"figma_check_design_parity",
 			"figma_audit_code_adherence",
@@ -179,9 +181,10 @@ export const TOOLSETS: Record<string, Toolset> = {
 		],
 	},
 	motion: {
-		description: "animations, shaders, code layers",
+		description: "animations, Motion → CSS export, shaders, code layers",
 		tools: [
 			"figma_get_animations",
+			"figma_animations_to_css",
 			"figma_apply_animation",
 			"figma_remove_animation",
 			"figma_manage_animation_styles",

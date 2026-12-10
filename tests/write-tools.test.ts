@@ -186,8 +186,8 @@ describe("Write Tools", () => {
 			expect(parsed.error).toContain("Node is locked");
 		});
 
-		it("figma_clone_node throws when connector returns success:false", async () => {
-			mockConnector.cloneNode.mockResolvedValue({
+		it("figma_clone_node throws when the clone script fails", async () => {
+			mockConnector.executeCodeViaUI.mockResolvedValue({
 				success: false,
 				error: "Cannot clone page node",
 			});
@@ -1007,6 +1007,22 @@ describe("code.js CREATE_COMPONENT_SET Mode B hardening", () => {
 		expect(c1.name).toBe("State=default");
 		expect(c2.name).toBe("State=hover");
 		expect(result.data.variantCount).toBe(2);
+	});
+
+	it("creates the set where the components are when no parentId is given", async () => {
+		const section = { id: "7:81", type: "SECTION", appendChild: () => {} };
+		const c1: any = { ...makeComponent("c1", "A"), parent: section };
+		const c2: any = { ...makeComponent("c2", "B"), parent: section };
+		const sandbox = makeComponentSetSandbox([c1, c2]);
+		const result = await runHandler(sandbox, { componentIds: ["c1", "c2"] });
+		expect(result.success).toBe(true);
+		expect(result.data.componentSet.parentId).toBe("7:81");
+	});
+
+	it("still falls back to the page for components directly on it", async () => {
+		const sandbox = makeComponentSetSandbox([makeComponent("c1", "A"), makeComponent("c2", "B")]);
+		const result = await runHandler(sandbox, { componentIds: ["c1", "c2"] });
+		expect(result.data.componentSet.parentId).toBe("0:1");
 	});
 
 	it("rejects variantProperties VALUES containing '=' or ',' and restores earlier renames", async () => {

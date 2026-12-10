@@ -19,6 +19,7 @@ import type { SkillCatalog } from "@modelcontextprotocol/server/ext/skills";
 import { loadSkills } from "@modelcontextprotocol/server/ext/skills/node";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "url";
 import { dirname, resolve, join } from "path";
 import {
@@ -108,6 +109,7 @@ import { registerMotionTools } from "./core/motion-tools.js";
 import { registerCodeLayerTools } from "./core/code-layer-tools.js";
 import { registerShaderTools } from "./core/shader-tools.js";
 import { registerLayoutTools } from "./core/layout-tools.js";
+import { registerCompareRenderTool } from "./core/compare-render.js";
 import { registerAssetTools } from "./core/asset-tools.js";
 import { createNodeAssetFs } from "./core/assets/node-fs.js";
 import { registerHtmlImportTools } from "./core/html-import-tools.js";
@@ -317,6 +319,29 @@ When creating or updating **multiple variables** (variables toolset), ALWAYS pre
 - **figma_setup_design_tokens**: Create a complete token system (collection + modes + variables) atomically in one call
 
 Batch tools are 10-50x faster because they execute in a single roundtrip. Use individual tools only for one-off operations.
+
+### DESIGN → CODE WORKFLOW (building UI from a Figma frame)
+1. **Find the frame**: figma_get_selection, or figma_execute listing figma.currentPage.children (id, name, size). Work per screen/frame.
+2. **Extract once, completely**: figma_get_component_for_development_deep({ nodeId, depth: 0, assetsDir: "<project>/figma-assets" }).
+   - Images (original bytes, also for layers clipped out of view) and all SVG are saved as files; the tree points at them (fill.file, node.svgFile).
+   - Read **webHints** first — they name the layers that will NOT translate 1:1.
+   - Large results get saved to a file by the client: read that file with a script; do not guess values.
+3. **Get the reference**: figma_capture_screenshot({ nodeId, savePath, scale: 1 or 2 }) — full resolution, for your own checks.
+4. **Rebuild the layer stack as Figma has it** — do not eyeball opacity or colours:
+   - Frames without auto layout: position children at their x/y (relative to the parent). Auto layout → flex with the same gap/padding/alignment.
+   - clipsContent: true → overflow: hidden on that element (blurred glows partly outside a clipping frame only show the part that bleeds in).
+   - Figma blur radius r → CSS blur(r / 2): LAYER_BLUR → filter, BACKGROUND_BLUR → backdrop-filter.
+   - Blend modes (OVERLAY etc.): CSS mix-blend-mode only blends inside the nearest isolated group, and any mix-blend-mode child silently disables backdrop-filter on its siblings. Bake the resulting colour instead (sample it from the reference) or wrap blended layers in isolation: isolate away from glass.
+   - Paints: keep every fill in order (a node can stack several), with paint opacity; gradientTransform gives the direction; INSIDE strokes = inset border/box-shadow.
+   - Text: fontFamily/fontStyle/fontSize/lineHeight/letterSpacing exactly; text boxes have fixed heights — set line-height to match. Styled segments (styledSegments) are separate spans. SF Pro → -apple-system, "SF Pro Display/Text".
+   - Icons: use svgFile, placed at node x/y + svgOffset. glyphIcon nodes are icon-font glyphs (SF Symbols) — never render them as text.
+   - Images: fill.file with the paint's scaleMode (FILL → object-fit: cover, FIT → contain, CROP → apply imageTransform).
+5. **Verify with figma_compare_render({ nodeId, url })** after every meaningful change and apply its \`todo\` list top to bottom, then run it again — until \`todo\` is empty. Each line names the Figma layer [in brackets], the CSS selector and the exact target value; apply them literally. A "Fonts:" line comes first and blocks everything else: until the design's font renders, text sizes and positions cannot match. A "Gap:" line means fix the container's gap, not each child. "Text width … different version" is informational. Do not stop at "looks close" in a scaled-down screenshot.
+6. Interactions (tabs, sheets, scrolling) are not in the frame — build them, but keep the frame's default state pixel-identical (e.g. support a ?state= query for comparisons).
+7. **Animations (Figma Motion)**: figma_animations_to_css({ nodeId }) gives ready CSS (@keyframes + per-layer animation lines; presets and keyframe tracks, springs as linear()). Paste it, keep the selectors on the matching elements, then figma_compare_render({ nodeId, url, atTime: [0.3, 0.6, 1] }) — its \`motion\` section compares delay, duration, easing and values per layer, plus frames from Figma's own export. "Minor:" lines there are informational. The reverse (CSS → Figma) has no parser: write the motion with figma_apply_animation (presets or keyframes) by hand.
+
+### REST vs PLUGIN
+Tools marked "Requires Desktop Bridge" go through the plugin and keep working when the Figma REST API is rate limited (Starter plans can be blocked for days). Prefer them; REST-only tools (versions, comments, file JSON via REST) fail fast with the wait time.
 
 ### DESIGN BEST PRACTICES
 For component-specific design guidance (sizing, proportions, accessibility, etc.), query the Design Systems Assistant MCP which provides up-to-date best practices for any component type.
@@ -575,6 +600,26 @@ If Design Systems Assistant MCP is not available, install it from: https://githu
 	}
 
 	private registerTools(server: McpServer): void {
+		if (process.argv.includes("--local-pairing") && process.env.FIGMA_PAIRING_IN_MCP === "1") {
+			server.registerTool(
+				"figma_get_local_pairing_code",
+				{
+					description:
+						"Get a fresh one-time code to connect another Figma Desktop file. Existing connections stay active. Call only when ready to pair. Enter the code directly in the local plugin UI and keep it out of chat messages.",
+					inputSchema: z.object({}),
+				},
+				async () => {
+					const pairing = this.wsServer?.issuePairingCode();
+					return {
+						content: [{ type: "text" as const, text: pairing
+							? JSON.stringify(pairing)
+							: "The local bridge is unavailable or a pairing is still in progress. Check figma_get_status." }],
+						isError: !pairing,
+					};
+				},
+			);
+		}
+
 		// Tool 1: Get Console Logs
 		server.registerTool(
 			"figma_get_console_logs",
@@ -1049,8 +1094,17 @@ If Design Systems Assistant MCP is not available, install it from: https://githu
 					}
 
 					if (transport === "websocket") {
-						responseData.ai_instruction =
-							"Plugin UI reloaded via WebSocket. The plugin's code.js continues running; only the UI iframe was refreshed. The WebSocket connection will auto-reconnect in a few seconds.";
+						// A paired plugin UI doesn't reconnect on its own after a reload: it
+						// waits for the user (Connect in Figma MCP Desktop mode, a new code
+						// in local pairing mode). Say so instead of promising a reconnect.
+						const desktopManaged = process.argv.includes("--desktop-managed");
+						const localPairing = process.argv.includes("--local-pairing");
+						responseData.ai_instruction = desktopManaged
+							? "Plugin UI reloaded. It does not reconnect on its own in Figma MCP Desktop mode: ask the user to click Connect in the plugin window, then check with figma_get_status."
+							: localPairing
+								? "Plugin UI reloaded. In local pairing mode it needs a new pairing code: ask the user to pair the plugin again, then check with figma_get_status."
+								: "Plugin UI reloaded via WebSocket. The plugin's code.js continues running; only the UI iframe was refreshed. The WebSocket connection will auto-reconnect in a few seconds.";
+						if (desktopManaged || localPairing) responseData.reconnect = "manual";
 					}
 
 					return {
@@ -3545,6 +3599,9 @@ If Design Systems Assistant MCP is not available, install it from: https://githu
 		// Register Deep Component tools (full Plugin API tree extraction for code generation)
 		registerDeepComponentTools(server, () => this.getDesktopConnector());
 
+		// Pixel comparison of an implementation against its Figma frame (headless Chrome)
+		registerCompareRenderTool(server, () => this.getDesktopConnector());
+
 		// Register FigJam-specific tools (sticky notes, connectors, tables, etc.)
 		registerFigJamTools(server, () => this.getDesktopConnector());
 
@@ -3721,6 +3778,13 @@ If Design Systems Assistant MCP is not available, install it from: https://githu
 	 */
 	async start(): Promise<void> {
 		try {
+			const desktop = process.argv.includes("--desktop-managed");
+			const desktopKey = desktop ? process.env.FIGMA_DESKTOP_PAIRING_KEY : undefined;
+			if (desktop && (!/^[0-9a-f]{64}$/.test(desktopKey ?? "") ||
+				!/^[0-9a-f]{64}$/.test(process.env.FIGMA_MCP_HTTP_TOKEN ?? ""))) {
+				throw new Error("Desktop mode requires installation and HTTP authentication keys.");
+			}
+			if (desktop) this.stablePluginPath = process.env.FIGMA_DESKTOP_MANIFEST || null;
 			logger.info(
 				{ config: this.config },
 				"Starting Figma Console MCP (Local Mode)",
@@ -3732,7 +3796,7 @@ If Design Systems Assistant MCP is not available, install it from: https://githu
 				const thisFile = fileURLToPath(import.meta.url);
 				const packageRoot = dirname(dirname(thisFile));
 				const sourcePluginDir = resolve(packageRoot, "figma-desktop-bridge");
-				if (existsSync(sourcePluginDir)) {
+				if (existsSync(sourcePluginDir) && !desktop && !process.argv.includes("--local-pairing")) {
 					this.stablePluginPath = setupStablePluginDir(sourcePluginDir);
 				}
 			} catch {
@@ -3742,20 +3806,24 @@ If Design Systems Assistant MCP is not available, install it from: https://githu
 			// Start WebSocket bridge server with port range fallback.
 			// If the preferred port is taken (e.g., Claude Desktop Chat tab already bound it),
 			// try subsequent ports in the range (9223-9232) so multiple instances can coexist.
-			const wsHost = process.env.FIGMA_WS_HOST || "localhost";
-			this.wsPreferredPort = parseInt(
-				process.env.FIGMA_WS_PORT || String(DEFAULT_WS_PORT),
-				10,
-			);
+			const paired = process.argv.includes("--local-pairing");
+			const wsHost = paired || desktop ? "127.0.0.1" : process.env.FIGMA_WS_HOST || "localhost";
+			const pairing = paired && !desktop ? {
+				clientSecret: randomBytes(16).toString("hex"),
+				serverProof: randomBytes(16).toString("hex"),
+				expiresAt: Date.now() + 5 * 60_000,
+				used: false,
+			} : undefined;
+			this.wsPreferredPort = desktop ? 9232 : parseInt(process.env.FIGMA_WS_PORT || String(DEFAULT_WS_PORT), 10);
 
 			// Clean up stale/orphaned MCP server instances before trying to bind.
 			// Step 1: Remove stale port files and terminate zombie processes that have port files
-			cleanupStalePortFiles();
+			if (!paired && !desktop) cleanupStalePortFiles();
 			// Step 2: Deep scan for orphaned processes holding ports WITHOUT port files
 			// (e.g., old instances from before port file tracking, or files already cleaned up)
-			cleanupOrphanedProcesses(this.wsPreferredPort);
+			if (!paired && !desktop) cleanupOrphanedProcesses(this.wsPreferredPort);
 
-			const portsToTry = getPortRange(this.wsPreferredPort);
+			const portsToTry = desktop ? [this.wsPreferredPort] : getPortRange(this.wsPreferredPort);
 			let boundPort: number | null = null;
 			// Distinguish "every port was in use" from "bind failed for another
 			// reason" — eviction must only fire for genuine port exhaustion, and
@@ -3764,12 +3832,15 @@ If Design Systems Assistant MCP is not available, install it from: https://githu
 
 			for (const port of portsToTry) {
 				try {
-					this.wsServer = new FigmaWebSocketServer({ port, host: wsHost });
+					this.wsServer = new FigmaWebSocketServer({ port, host: wsHost, pairing, desktopKey });
 					await this.wsServer.start();
 
 					// Get the actual bound port (should match, but verify)
 					const addr = this.wsServer.address();
 					boundPort = addr?.port ?? port;
+					if (pairing && process.env.FIGMA_PAIRING_IN_MCP !== "1") {
+						console.error(`Figma local pairing (valid for 5 minutes): ${boundPort}-${pairing.clientSecret}${pairing.serverProof}`);
+					}
 					this.wsActualPort = boundPort;
 
 					if (boundPort !== this.wsPreferredPort) {
@@ -3830,14 +3901,10 @@ If Design Systems Assistant MCP is not available, install it from: https://githu
 			// Phase 3: If all ports exhausted, try evicting the oldest instance and
 			// retry ONCE. Only for genuine EADDRINUSE exhaustion — killing a healthy
 			// sibling can't fix an EACCES/EADDRNOTAVAIL bind failure.
-			if (
-				!boundPort &&
-				!lastNonPortError &&
-				evictOldestInstance(this.wsPreferredPort)
-			) {
+			if (!paired && !desktop && !boundPort && !lastNonPortError && evictOldestInstance(this.wsPreferredPort)) {
 				for (const port of portsToTry) {
 					try {
-						this.wsServer = new FigmaWebSocketServer({ port, host: wsHost });
+						this.wsServer = new FigmaWebSocketServer({ port, host: wsHost, pairing });
 						await this.wsServer.start();
 						const addr = this.wsServer.address();
 						boundPort = addr?.port ?? port;
@@ -3968,7 +4035,8 @@ If Design Systems Assistant MCP is not available, install it from: https://githu
 			// Periodically reap orphaned/zombie servers for the whole run, not just
 			// at startup, so the port range stays clean over long sessions. Runs
 			// only when the WS bridge actually bound a port. Unref'd internally.
-			if (this.wsActualPort !== null && !this.wsReaperStop) {
+			if (desktop && this.wsActualPort === null) throw new Error("Could not start the Figma bridge on port 9232.");
+			if (!desktop && this.wsActualPort !== null && !this.wsReaperStop) {
 				this.wsReaperStop = startPeriodicReaper(this.wsPreferredPort);
 			}
 
@@ -4002,6 +4070,7 @@ If Design Systems Assistant MCP is not available, install it from: https://githu
 			logger.info("MCP server started successfully on stdio transport");
 
 			await this.startHttpEndpoint();
+			if (desktop && !this.httpEndpoint) throw new Error(this.httpStartupError || "Could not start the local MCP endpoint.");
 
 			// 🆕 AUTO-CONNECT: Start monitoring immediately if Figma Desktop is available
 			// This enables "get latest logs" workflow without requiring manual setup
@@ -4026,7 +4095,7 @@ If Design Systems Assistant MCP is not available, install it from: https://githu
 	private async startHttpEndpoint(): Promise<void> {
 		let port: number | null;
 		try {
-			port = parseHttpPort(process.env.FIGMA_MCP_HTTP_PORT);
+			port = process.argv.includes("--local-pairing") ? null : parseHttpPort(process.env.FIGMA_MCP_HTTP_PORT);
 		} catch (error) {
 			this.httpStartupError =
 				error instanceof Error ? error.message : String(error);

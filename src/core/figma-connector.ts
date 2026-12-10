@@ -138,7 +138,7 @@ export interface IFigmaConnector {
   getAnnotationCategories(): Promise<any>;
 
   // Deep component extraction (full visual tree with tokens, interactions, instance refs)
-  deepGetComponent(nodeId: string, depth?: number): Promise<any>;
+  deepGetComponent(nodeId: string, depth?: number, options?: { exportSvg?: boolean; exportImages?: boolean }): Promise<any>;
 
   // Component set analysis (variant state machine + cross-variant diff)
   analyzeComponentSet(nodeId: string): Promise<any>;

@@ -21,6 +21,13 @@
  * Only loopback is served. Requests must name a loopback Host (blocks DNS
  * rebinding) and may not come from a non-loopback browser Origin (blocks web
  * pages). FIGMA_MCP_HTTP_TOKEN additionally requires a bearer token.
+ *
+ * With a token, clients may instead authenticate with a one-time HMAC proof
+ * (`Authorization: FigmaHMAC <challenge>.<proof>`) so the token itself never
+ * leaves the client, and every authenticated response carries
+ * `X-Figma-Server-Proof` so the client can tell this server from a process that
+ * grabbed the port first. GET /identity?challenge=<challenge> returns the same
+ * server proof before a client sends anything.
  */
 
 import {
@@ -29,7 +36,7 @@ import {
 	type Server,
 	type ServerResponse,
 } from "node:http";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import {
 	NodeStreamableHTTPServerTransport,
 	toNodeHandler,
@@ -52,6 +59,38 @@ export const SESSION_IDLE_MS = 30 * 60 * 1000;
 export const MAX_SESSIONS = 32;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+export const IDENTITY_PATH = "/identity";
+export const SERVER_PROOF_HEADER = "x-figma-server-proof";
+const HMAC_SCHEME = "FigmaHMAC ";
+const CHALLENGE_TTL_MS = 30_000;
+/** `<13-digit ms timestamp>.<32 hex nonce>` */
+const CHALLENGE_RE = /^\d{13}\.[0-9a-f]{32}$/;
+
+/** HMAC proof for the HTTP endpoint. Roles keep client and server proofs from being swapped. */
+export function httpProof(token: string, role: "client" | "server", challenge: string): string {
+	return createHmac("sha256", token).update(`figma-mcp-http-v1:${role}:${challenge}`).digest("hex");
+}
+
+function freshChallenge(challenge: string, now = Date.now()): boolean {
+	return CHALLENGE_RE.test(challenge) && Math.abs(now - Number(challenge.slice(0, 13))) <= CHALLENGE_TTL_MS;
+}
+
+function sameHex(a: string, b: string): boolean {
+	const x = Buffer.from(a, "hex");
+	const y = Buffer.from(b, "hex");
+	return x.length === 32 && y.length === 32 && timingSafeEqual(x, y);
+}
+
+/** Remembers HMAC challenges until they expire so each is accepted once. */
+export class ChallengeCache {
+	private seen = new Map<string, number>();
+	use(challenge: string, now = Date.now()): boolean {
+		for (const [c, expires] of this.seen) if (expires < now) this.seen.delete(c);
+		if (this.seen.has(challenge)) return false;
+		this.seen.set(challenge, Number(challenge.slice(0, 13)) + CHALLENGE_TTL_MS);
+		return true;
+	}
+}
 
 export interface LocalHttpOptions {
 	port: number;
@@ -104,6 +143,7 @@ export function rejectReason(
 	headers: IncomingMessage["headers"],
 	port: number,
 	token: string | undefined,
+	challenges: ChallengeCache = new ChallengeCache(),
 ): { status: number; message: string } | null {
 	const host = headers.host;
 	if (
@@ -133,6 +173,14 @@ export function rejectReason(
 	}
 	if (token) {
 		const auth = headers.authorization ?? "";
+		if (auth.startsWith(HMAC_SCHEME)) {
+			const [challenge = "", proof = ""] = splitHmac(auth.slice(HMAC_SCHEME.length));
+			if (!freshChallenge(challenge) || !/^[0-9a-f]{64}$/.test(proof) ||
+				!sameHex(proof, httpProof(token, "client", challenge)) || !challenges.use(challenge)) {
+				return { status: 401, message: "Missing, stale or wrong HMAC proof" };
+			}
+			return null;
+		}
 		const given = Buffer.from(auth.startsWith("Bearer ") ? auth.slice(7) : "");
 		const expected = Buffer.from(token);
 		if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
@@ -143,6 +191,18 @@ export function rejectReason(
 		}
 	}
 	return null;
+}
+
+/** `<ts>.<nonce>.<proof>` → [`<ts>.<nonce>`, `<proof>`] */
+function splitHmac(value: string): [string, string] {
+	const i = value.lastIndexOf(".");
+	return i < 0 ? ["", ""] : [value.slice(0, i), value.slice(i + 1)];
+}
+
+/** Challenge an HMAC request authenticated with, or null for bearer/no auth. */
+function hmacChallenge(headers: IncomingMessage["headers"]): string | null {
+	const auth = headers.authorization ?? "";
+	return auth.startsWith(HMAC_SCHEME) ? splitHmac(auth.slice(HMAC_SCHEME.length))[0] : null;
 }
 
 function sendError(
@@ -194,6 +254,7 @@ export async function startLocalHttpTransport(
 ): Promise<LocalHttpHandle> {
 	const host = options.host ?? "127.0.0.1";
 	const sessions = new Map<string, Session>();
+	const challenges = new ChallengeCache();
 	const reportError = (error: Error) =>
 		logger.warn({ err: error.message }, "HTTP MCP (2026-07-28) request error");
 	// Modern leg only: legacy traffic never reaches it (routed below), and
@@ -224,12 +285,24 @@ export async function startLocalHttpTransport(
 	};
 
 	const handle = async (req: IncomingMessage, res: ServerResponse) => {
-		const path = (req.url ?? "").split("?")[0];
+		const [path, query = ""] = (req.url ?? "").split("?");
+		if (path === IDENTITY_PATH && options.token && req.method === "GET") {
+			// Same Host/Origin rules as /mcp, but no auth: proving identity must come first.
+			const rejected = rejectReason(req.headers, actualPort, undefined);
+			const challenge = new URLSearchParams(query).get("challenge") ?? "";
+			if (rejected || !freshChallenge(challenge)) {
+				sendError(res, rejected?.status ?? 400, rejected?.message ?? "Missing or stale challenge");
+				return;
+			}
+			res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+			res.end(JSON.stringify({ proof: httpProof(options.token, "server", challenge) }));
+			return;
+		}
 		if (path !== MCP_HTTP_PATH) {
 			sendError(res, 404, `Not found; the MCP endpoint is ${MCP_HTTP_PATH}`);
 			return;
 		}
-		const rejected = rejectReason(req.headers, actualPort, options.token);
+		const rejected = rejectReason(req.headers, actualPort, options.token, challenges);
 		if (rejected) {
 			logger.warn(
 				{
@@ -242,6 +315,8 @@ export async function startLocalHttpTransport(
 			sendError(res, rejected.status, rejected.message);
 			return;
 		}
+		const challenge = options.token ? hmacChallenge(req.headers) : null;
+		if (challenge) res.setHeader(SERVER_PROOF_HEADER, httpProof(options.token!, "server", challenge));
 
 		const sessionId = req.headers["mcp-session-id"];
 		if (typeof sessionId === "string") {

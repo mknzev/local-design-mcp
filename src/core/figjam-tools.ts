@@ -4,6 +4,15 @@ import { createChildLogger } from "./logger.js";
 
 const logger = createChildLogger({ component: "figjam-tools" });
 
+/**
+ * The plugin reports refusals (wrong file type, missing node) as
+ * { success: false, error } rather than throwing; without this the tool
+ * returned them as a normal, non-error result.
+ */
+function throwIfFailed(result: any): void {
+	if (result && result.success === false) throw new Error(result.error || "The Desktop Bridge plugin refused the command");
+}
+
 /** Valid sticky note colors */
 const STICKY_COLORS = [
 	"YELLOW",
@@ -91,6 +100,7 @@ export function registerFigJamTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.createSticky({ text, color, x, y });
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -138,6 +148,7 @@ export function registerFigJamTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.createStickies({ stickies });
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -201,6 +212,7 @@ Nodes must exist on the board (stickies, shapes, etc.). Use their node IDs from 
 					startMagnet,
 					endMagnet,
 				});
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -303,6 +315,7 @@ Nodes must exist on the board (stickies, shapes, etc.). Use their node IDs from 
 					fontSize,
 					strokeDashPattern,
 				});
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -368,6 +381,7 @@ Nodes must exist on the board (stickies, shapes, etc.). Use their node IDs from 
 					height,
 					fillColor,
 				});
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -428,6 +442,7 @@ Nodes must exist on the board (stickies, shapes, etc.). Use their node IDs from 
 					x,
 					y,
 				});
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -478,6 +493,7 @@ Nodes must exist on the board (stickies, shapes, etc.). Use their node IDs from 
 					x,
 					y,
 				});
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -590,6 +606,7 @@ Nodes must exist on the board (stickies, shapes, etc.). Use their node IDs from 
 				`;
 
 				const result = await connector.executeCodeViaUI(code, 10000);
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -646,6 +663,7 @@ Use this to understand what's on a board before modifying it, or to extract stru
 					nodeTypes,
 					maxNodes,
 				});
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -679,6 +697,7 @@ Use this to understand relationships, flowcharts, and diagrams. Returns edges as
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.getConnections();
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};

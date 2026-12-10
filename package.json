@@ -28,6 +28,9 @@
 		"build:cloudflare": "tsc -p tsconfig.cloudflare.json",
 		"start": "wrangler dev",
 		"test": "jest",
+		"pair": "npm run build:local && node scripts/pair-local.mjs",
+		"test:pairing": "node scripts/test-pairing.mjs",
+		"desktop:build": "bash desktop/build.sh",
 		"test:watch": "jest --watch",
 		"test:coverage": "jest --coverage",
 		"format": "biome format --write",
@@ -54,7 +57,7 @@
 	"license": "MIT",
 	"repository": {
 		"type": "git",
-		"url": "https://github.com/southleft/figma-console-mcp.git"
+		"url": "https://github.com/mknzev/local-design-mcp.git"
 	},
 	"engines": {
 		"node": ">=20.0.0"
@@ -77,6 +80,7 @@
 		"@cloudflare/puppeteer": "^1.0.4",
 		"@modelcontextprotocol/client": "2.4.0",
 		"@modelcontextprotocol/sdk": "^1.32.1",
+		"@noble/hashes": "2.2.0",
 		"@types/jest": "^29.5.14",
 		"@types/jsdom": "^28.0.1",
 		"@types/node": "^22.10.2",

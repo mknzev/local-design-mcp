@@ -377,3 +377,47 @@ describe("Figma API Tools", () => {
 		});
 	});
 });
+
+describe("figma_get_file_data depth limit", () => {
+	it("marks nodes cut off by depth instead of returning an empty children list", async () => {
+		const server = createMockServer();
+		const api = createMockFigmaAPI();
+		// What the REST API returns at depth 2: the frame has layers, but they
+		// sit past the limit, so it comes back with children: [].
+		api.getFile.mockResolvedValue({
+			name: "F",
+			lastModified: "",
+			version: "1",
+			document: {
+				id: "0:0", name: "Document", type: "DOCUMENT",
+				children: [{ id: "0:1", name: "Page 1", type: "CANVAS", children: [
+					{ id: "1:4", name: "Card", type: "FRAME", children: [] },
+					{ id: "1:2", name: "Rect", type: "RECTANGLE" },
+				] }],
+			},
+		} as any);
+		registerFigmaAPITools(server as any, async () => api as any, () => MOCK_FILE_URL, new Map(), undefined, async () => createMockDesktopConnector() as any);
+
+		const res = await server._getTool("figma_get_file_data").handler({ depth: 2, verbosity: "summary" });
+		const page = JSON.parse(res.content[0].text).document.children[0];
+		expect(page.children[0]).toEqual({ id: "1:4", name: "Card", type: "FRAME", childrenNotLoaded: true });
+		expect(page.children[1]).toEqual({ id: "1:2", name: "Rect", type: "RECTANGLE" });
+	});
+});
+
+describe("figma_capture_screenshot savePath", () => {
+	it("writes the full-resolution export to disk", async () => {
+		const server = createMockServer();
+		const connector = createMockDesktopConnector();
+		connector.captureScreenshot.mockResolvedValue({ success: true, image: { base64: Buffer.from("png").toString("base64"), format: "PNG", scale: 2, byteLength: 3, bounds: { x: 0, y: 0, width: 390, height: 844 } } });
+		registerFigmaAPITools(server as any, async () => createMockFigmaAPI() as any, () => MOCK_FILE_URL, new Map(), undefined, async () => connector as any);
+		const file = require("path").join(require("os").tmpdir(), `shot-${Date.now()}`, "ref.png");
+		const result = await server._getTool("figma_capture_screenshot").handler({ nodeId: "1:1", format: "PNG", scale: 2, savePath: file });
+		expect(connector.captureScreenshot).toHaveBeenCalledWith("1:1", { format: "PNG", scale: 2, fullResolution: true });
+		expect(require("fs").readFileSync(file, "utf8")).toBe("png");
+		const parsed = parseResult(result);
+		expect(parsed).toMatchObject({ savedTo: file, imageAttached: false }); // 844 * 2 > 1568
+		expect(result.content).toHaveLength(1);
+		expect(parsed.metadata.note).toMatch(/saved to .* not attached/);
+	});
+});

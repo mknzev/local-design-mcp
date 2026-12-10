@@ -14,6 +14,7 @@
  */
 
 import { WebSocketServer as WSServer, WebSocket } from 'ws';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'events';
 import { createServer as createHttpServer, IncomingMessage, ServerResponse } from 'http';
 import type { Server as HttpServer } from 'http';
@@ -123,6 +124,8 @@ const logger = createChildLogger({ component: 'websocket-server' });
 export interface WebSocketServerOptions {
   port: number;
   host?: string;
+  pairing?: { clientSecret: string; serverProof: string; expiresAt: number; used: boolean };
+  desktopKey?: string;
   /**
    * Version of the plugin files shipped with this server, used for the
    * FILE_INFO version handshake. Defaults to the PLUGIN_VERSION parsed from
@@ -270,6 +273,7 @@ export class FigmaWebSocketServer extends EventEmitter {
   private stalledFiles: Map<string, StalledFile> = new Map();
   private requestIdCounter = 0;
   private options: WebSocketServerOptions;
+  private desktopNonces = new Map<string, number>();
   private _isStarted = false;
   private _startedAt = Date.now();
   /** Set when ::1 was unreachable and the server re-bound on IPv4. */
@@ -285,6 +289,40 @@ export class FigmaWebSocketServer extends EventEmitter {
     super();
     this.options = options;
     this._startedAt = Date.now();
+  }
+
+  issuePairingCode(): { code: string; expiresInSeconds: number } | null {
+    const pairing = this.options.pairing;
+    const port = this.address()?.port;
+    if (!pairing || !port || this._pendingClients.size) return null;
+
+    const expiresInSeconds = 300;
+    pairing.clientSecret = randomBytes(16).toString('hex');
+    pairing.serverProof = randomBytes(16).toString('hex');
+    pairing.expiresAt = Date.now() + expiresInSeconds * 1000;
+    pairing.used = false;
+    return { code: `${port}-${pairing.clientSecret}${pairing.serverProof}`, expiresInSeconds };
+  }
+
+  private desktopProof(role: 'client' | 'server', challenge: string): Buffer {
+    return createHmac('sha256', Buffer.from(this.options.desktopKey!, 'hex'))
+      .update(`figma-desktop-v1:${role}:${challenge}`).digest();
+  }
+
+  private verifyDesktopProtocol(header: string | undefined): boolean {
+    const match = /^figma-desktop-v1,\s*(\d{13}\.[0-9a-f]{32})\.([0-9a-f]{64})$/.exec(header ?? '');
+    if (!match) return false;
+    const [, challenge, proof] = match;
+    const timestamp = Number(challenge.slice(0, 13));
+    const now = Date.now();
+    const ttl = 30_000;
+    if (Math.abs(now - timestamp) > ttl || this.desktopNonces.has(challenge) ||
+        !timingSafeEqual(Buffer.from(proof, 'hex'), this.desktopProof('client', challenge))) return false;
+    for (const [nonce, expiresAt] of this.desktopNonces) {
+      if (expiresAt < now) this.desktopNonces.delete(nonce);
+    }
+    this.desktopNonces.set(challenge, timestamp + ttl);
+    return true;
   }
 
   /**
@@ -354,6 +392,7 @@ export class FigmaWebSocketServer extends EventEmitter {
         this.wss = new WSServer({
           server: this.httpServer,
           maxPayload: 100 * 1024 * 1024, // 100MB — screenshots and large component data can be big
+          handleProtocols: (protocols) => protocols.values().next().value ?? false,
           verifyClient: (info, callback) => {
             // Mitigate Cross-Site WebSocket Hijacking (CSWSH):
             // Reject connections from unexpected browser origins.
@@ -366,6 +405,22 @@ export class FigmaWebSocketServer extends EventEmitter {
               origin === 'https://www.figma.com' ||
               origin === 'https://figma.com';
             if (allowed) {
+              if (this.options.desktopKey && !this.verifyDesktopProtocol(info.req.headers['sec-websocket-protocol'])) {
+                callback(false, 401, 'Desktop authentication required');
+                return;
+              }
+              const pairing = this.options.pairing;
+              if (pairing) {
+                const protocols = info.req.headers['sec-websocket-protocol']?.split(',').map(value => value.trim());
+                const offered = protocols?.[1];
+                if (pairing.used || Date.now() >= pairing.expiresAt ||
+                    protocols?.length !== 2 || protocols[0] !== 'figma-local-v1' ||
+                    !offered || !/^pair-[0-9a-f]{32}$/.test(offered) ||
+                    !timingSafeEqual(Buffer.from(offered.slice(5), 'hex'), Buffer.from(pairing.clientSecret, 'hex'))) {
+                  callback(false, 401, 'Pairing required');
+                  return;
+                }
+              }
               callback(true);
             } else {
               logger.warn({ origin }, 'Rejected WebSocket connection from unauthorized origin');
@@ -428,7 +483,8 @@ export class FigmaWebSocketServer extends EventEmitter {
           });
         });
 
-        this.wss.on('connection', (ws: WebSocket) => {
+        this.wss.on('connection', (ws: WebSocket, request: IncomingMessage) => {
+          if (this.options.pairing) this.options.pairing.used = true;
           // Add to pending until FILE_INFO identifies the file
           const pendingTimeout = setTimeout(() => {
             if (this._pendingClients.has(ws)) {
@@ -447,6 +503,9 @@ export class FigmaWebSocketServer extends EventEmitter {
                 port: (this.wss!.address() as any)?.port,
                 pid: process.pid,
                 serverVersion: SERVER_VERSION,
+                pairingProof: this.options.desktopKey
+                  ? this.desktopProof('server', request.headers['sec-websocket-protocol']!.split(',')[1].trim().split('.').slice(0, 2).join('.')).toString('hex')
+                  : this.options.pairing?.serverProof,
                 startedAt: this._startedAt,
               },
             }));

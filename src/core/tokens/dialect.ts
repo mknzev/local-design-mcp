@@ -227,8 +227,11 @@ export function canonicalizeTokenValueForComparison(v: unknown): unknown {
  */
 function numericLiteralToCanonical(literal: unknown): number | null {
   if (typeof literal === "string") {
-    const m = literal.trim().match(/^(-?(?:\d+\.?\d*|\.\d+))px$/i);
-    return m ? Number(m[1]) : null;
+    // "16px", and durations "220ms" / "0.22s" (Figma reads TIMING back as
+    // { value, unit: "ms" }, so a string duration always looked changed).
+    const m = literal.trim().match(/^(-?(?:\d+\.?\d*|\.\d+))(px|ms|s)$/i);
+    if (!m) return null;
+    return m[2].toLowerCase() === "s" ? Number(m[1]) * 1000 : Number(m[1]);
   }
   if (
     literal &&

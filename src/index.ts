@@ -897,7 +897,7 @@ export class FigmaConsoleMCPv3 extends McpAgent {
 		registerAnnotationTools(this.toolServer, getCloudDesktopConnector);
 
 		// Register Deep Component tools (Plugin API tree extraction for code generation)
-		registerDeepComponentTools(this.toolServer, getCloudDesktopConnector);
+		registerDeepComponentTools(this.toolServer, getCloudDesktopConnector, { isRemoteMode: true });
 
 		// Register Figma Slides tools (slide management, transitions, content)
 		registerSlidesTools(this.toolServer, getCloudDesktopConnector);
@@ -1415,7 +1415,7 @@ export default {
 			registerAnnotationTools(statelessServer as unknown as ToolServer, getCloudDesktopConnector);
 
 			// Register Deep Component tools
-			registerDeepComponentTools(statelessServer as unknown as ToolServer, getCloudDesktopConnector);
+			registerDeepComponentTools(statelessServer as unknown as ToolServer, getCloudDesktopConnector, { isRemoteMode: true });
 
 			// Register Figma Slides tools
 			registerSlidesTools(statelessServer as unknown as ToolServer, getCloudDesktopConnector);

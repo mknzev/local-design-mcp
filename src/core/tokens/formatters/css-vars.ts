@@ -11,7 +11,7 @@
  *   - Aliases resolve to `var(--target-token)` so CSS cascading still works.
  *   - Composite tokens (typography, shadow) expand into multiple primitive
  *     custom properties since CSS doesn't natively express composites.
- *   - Single-mode tokens go in `:root`.
+ *   - Single-mode tokens go in `:root`, whatever the mode is called.
  *   - Multi-mode tokens emit per-mode selectors. Heuristic: a mode named
  *     `Light`/`Default` becomes `:root`; `Dark` becomes `.dark` (Tailwind
  *     convention); other modes become `[data-theme="<name>"]`.
@@ -24,6 +24,7 @@ import { renderGradient } from "./gradient.js";
 import type { Token, TokenDocument, TokenSet, TokenValue } from "../types.js";
 import { buildTokenIndex, opaqueLibraryId, referenceTargetPath } from "../alias-resolver.js";
 import type { FormatOptions, FormatResult } from "./index.js";
+import { cssStructuredLiteral } from "./css-literal.js";
 
 export function formatCssVars(
   doc: TokenDocument,
@@ -50,7 +51,7 @@ export function formatCssVars(
           content: renderSingleSelector(
             doc.sets.filter((s) => s.name === set.name),
             mode,
-            selectorFor(mode),
+            selectorForMode(mode, doc.sets.filter((s) => s.name === set.name)),
             prefix,
             tokenIndex,
             warnings,
@@ -69,7 +70,7 @@ export function formatCssVars(
         content: renderSingleSelector(
           setsWithMode,
           mode,
-          selectorFor(mode),
+          selectorForMode(mode, setsWithMode),
           prefix,
           tokenIndex,
           warnings,
@@ -123,6 +124,18 @@ function slugify(s: string): string {
  *   - Dark → `.dark` (matches Tailwind's darkMode: "class" config)
  *   - anything else → `[data-theme="<name>"]` (general escape hatch)
  */
+/**
+ * Selector for a mode, given the sets it appears in. A mode that only ever
+ * shows up in single-mode collections is the only value those tokens have,
+ * so it goes in `:root` whatever it's called (a lone "Dark" mode used to land
+ * in `.dark` with no `:root` block at all, so nothing applied by default).
+ */
+function selectorForMode(mode: string, sets: TokenSet[]): string {
+  const owners = sets.filter((s) => s.modes.includes(mode));
+  if (owners.length > 0 && owners.every((s) => s.modes.length === 1)) return ":root";
+  return selectorFor(mode);
+}
+
 function selectorFor(mode: string): string {
   const lower = mode.toLowerCase();
   if (lower === "default" || lower === "light" || lower === "value") {
@@ -179,7 +192,7 @@ function renderMultiSelector(
   for (const set of sets) {
     for (const mode of set.modes) {
       if (!modeToSelector.has(mode)) {
-        modeToSelector.set(mode, selectorFor(mode));
+        modeToSelector.set(mode, selectorForMode(mode, sets));
       }
     }
   }
@@ -332,6 +345,8 @@ function pathToCssName(path: string[]): string {
  *   - Booleans render as their string form.
  */
 function formatCssValue(value: unknown, type: string): string {
+  const structured = cssStructuredLiteral(value, type);
+  if (structured !== undefined) return structured;
   if (typeof value === "number") {
     if (type === "dimension") return `${value}px`;
     return String(value);

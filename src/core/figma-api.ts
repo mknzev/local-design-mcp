@@ -185,7 +185,17 @@ export function requiredScopeFor(method: string, url: string): string | null {
   return null;
 }
 
+/** "45s", "12 min", "3 h" — for Retry-After values in error messages. */
+function formatWait(seconds: number): string {
+  if (seconds < 120) return `${Math.round(seconds)}s`;
+  if (seconds < 7200) return `${Math.round(seconds / 60)} min`;
+  return `${Math.round(seconds / 3600)} h`;
+}
+
 export class FigmaAPI {
+  /** Per-request REST timeout, kept under typical MCP client tool timeouts (60s). */
+  static REQUEST_TIMEOUT_MS = 45000;
+
   private accessToken: string;
 
   constructor(config: FigmaAPIConfig) {
@@ -221,24 +231,43 @@ export class FigmaAPI {
     // present (seconds), else exponential backoff (1s, 2s). Delays here run
     // inside the request promise — callers wrapping with withTimeout() still
     // get their race-based rejection if the overall wait exceeds their budget.
+    //
+    // A long Retry-After is not worth waiting out: two capped 30s waits took
+    // 60s+, past most MCP clients' request timeout, so callers saw a bare
+    // "Request timed out" instead of the rate limit. Waits over
+    // MAX_RETRY_WAIT_S fail at once with how long Figma asked to wait.
     const MAX_ATTEMPTS = 3;
+    const MAX_RETRY_WAIT_S = 10;
     let response: Response;
+    let retryAfterSeconds = NaN;
     for (let attempt = 1; ; attempt++) {
-      response = await fetch(url, {
-        ...options,
-        headers,
-      });
+      try {
+        response = await fetch(url, {
+          ...options,
+          headers,
+          // Never hang longer than an MCP client will wait for the tool.
+          signal: options.signal ?? AbortSignal.timeout(FigmaAPI.REQUEST_TIMEOUT_MS),
+        });
+      } catch (error) {
+        const name = (error as { name?: string } | null)?.name;
+        if ((name === 'TimeoutError' || name === 'AbortError') && !options.signal) {
+          throw new Error(`Figma API did not answer within ${FigmaAPI.REQUEST_TIMEOUT_MS / 1000}s (${new URL(url).pathname}). Try again, or ask for less (lower depth, specific node ids).`);
+        }
+        throw error;
+      }
 
       if (response.status !== 429 || attempt >= MAX_ATTEMPTS) {
         break;
       }
 
       const retryAfterHeader = response.headers.get('retry-after');
-      const retryAfterSeconds = retryAfterHeader ? Number(retryAfterHeader) : NaN;
-      // Cap Retry-After waits at 30s so a pathological header can't hang callers.
+      retryAfterSeconds = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+      if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > MAX_RETRY_WAIT_S) {
+        break;
+      }
       const delayMs =
         Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
-          ? Math.min(retryAfterSeconds, 30) * 1000
+          ? retryAfterSeconds * 1000
           : attempt * 1000; // 1s after attempt 1, 2s after attempt 2
       logger.warn(
         { url, attempt, delayMs, retryAfterHeader },
@@ -279,7 +308,16 @@ export class FigmaAPI {
             : ` — ${method} ${path} needs the ${scope} scope. If your personal access token was created without it, generate a new one that includes it (figma.com → Settings → Security → Personal access tokens) and update FIGMA_ACCESS_TOKEN.`;
         }
       } else if (response.status === 429) {
-        message += ' Rate limited by Figma — wait a moment and retry.';
+        const wait = Number(response.headers.get('retry-after'));
+        const limitType = response.headers.get('x-figma-rate-limit-type');
+        const planTier = response.headers.get('x-figma-plan-tier');
+        message += Number.isFinite(wait) && wait > 0
+          ? ` Rate limited by Figma — it asks to wait ${formatWait(wait)} before retrying.`
+          : ' Rate limited by Figma — wait a moment and retry.';
+        if (limitType || planTier) {
+          message += ` (${[planTier && `plan tier: ${planTier}`, limitType && `limit: ${limitType}`].filter(Boolean).join(', ')})`;
+        }
+        message += ' Tools that read through the Desktop Bridge plugin keep working meanwhile.';
       }
 
       const err = new Error(message);

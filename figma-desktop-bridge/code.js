@@ -731,9 +731,17 @@ figma.ui.onmessage = async (msg) => {
       }
 
       // Add additional modes if provided
+      // If Figma refuses a mode (Starter plans allow one per collection),
+      // remove the half-made collection rather than leave it behind.
       if (msg.additionalModes && msg.additionalModes.length > 0) {
         for (var i = 0; i < msg.additionalModes.length; i++) {
-          collection.addMode(msg.additionalModes[i]);
+          try {
+            collection.addMode(msg.additionalModes[i]);
+          } catch (modeError) {
+            collection.remove();
+            var reason = modeError && modeError.message ? modeError.message : String(modeError);
+            throw new Error('Could not add mode "' + msg.additionalModes[i] + '" (' + reason + '), so the collection was not created. Figma Starter plans allow one mode per collection.');
+          }
         }
       }
 
@@ -767,6 +775,13 @@ figma.ui.onmessage = async (msg) => {
       var variable = await figma.variables.getVariableByIdAsync(msg.variableId);
       if (!variable) {
         throw new Error('Variable not found: ' + msg.variableId);
+      }
+      // Figma keeps deleted variables reachable by id (for undo), so a second
+      // delete used to "succeed". A local variable that is no longer listed
+      // is already gone.
+      if (!variable.remote) {
+        var stillLocal = (await figma.variables.getLocalVariablesAsync()).some(function(v) { return v.id === variable.id; });
+        if (!stillLocal) throw new Error('Variable ' + msg.variableId + ' ("' + variable.name + '") was already deleted.');
       }
 
       var deletedInfo = {
@@ -806,6 +821,11 @@ figma.ui.onmessage = async (msg) => {
       var collection = await figma.variables.getVariableCollectionByIdAsync(msg.collectionId);
       if (!collection) {
         throw new Error('Collection not found: ' + msg.collectionId);
+      }
+      // Deleted collections stay reachable by id (for undo); see DELETE_VARIABLE.
+      if (!collection.remote) {
+        var collectionLive = (await figma.variables.getLocalVariableCollectionsAsync()).some(function(c) { return c.id === collection.id; });
+        if (!collectionLive) throw new Error('Collection ' + msg.collectionId + ' ("' + collection.name + '") was already deleted.');
       }
 
       var deletedInfo = {
@@ -1838,7 +1858,15 @@ figma.ui.onmessage = async (msg) => {
 
         // Visual
         try {
-          if (n.fills && n.fills !== figma.mixed && n.fills.length > 0) props.fills = n.fills;
+          if (n.fills && n.fills !== figma.mixed && n.fills.length > 0) {
+            props.fills = n.fills;
+            if (exportImages) {
+              for (var fi = 0; fi < n.fills.length; fi++) {
+                var fp = n.fills[fi];
+                if (fp && fp.type === 'IMAGE' && fp.visible !== false && fp.imageHash) imageHashes[fp.imageHash] = true;
+              }
+            }
+          }
         } catch (e) { /* mixed fills */ }
         try {
           if (n.strokes && n.strokes.length > 0) props.strokes = n.strokes;
@@ -1989,15 +2017,92 @@ figma.ui.onmessage = async (msg) => {
 
         // Dimensions
         try {
-          props.width = Math.round(n.width);
-          props.height = Math.round(n.height);
+          props.width = round2(n.width);
+          props.height = round2(n.height);
         } catch (e) {}
+
+        // Geometry: position inside the parent, rotation, arcs, dashes.
+        // Without these, absolutely placed layers, ring/pie charts and dashed
+        // strokes cannot be rebuilt in code.
+        try {
+          if (n !== rootNode && n.parent && n.parent.absoluteTransform && n.absoluteTransform) {
+            var pt = n.parent.absoluteTransform, nt = n.absoluteTransform;
+            // Offset from the parent's origin in the parent's own axes
+            var dx = nt[0][2] - pt[0][2], dy = nt[1][2] - pt[1][2];
+            props.x = round2(pt[0][0] * dx + pt[1][0] * dy);
+            props.y = round2(pt[0][1] * dx + pt[1][1] * dy);
+          }
+        } catch (e) {}
+        try { if (n.layoutPositioning === 'ABSOLUTE') props.layoutPositioning = 'ABSOLUTE'; } catch (e) {}
+        try { if (typeof n.rotation === 'number' && Math.abs(n.rotation) > 0.01) props.rotation = round2(n.rotation); } catch (e) {}
+        try {
+          if (n.type === 'ELLIPSE' && n.arcData) {
+            var arc = n.arcData;
+            var sweep = arc.endingAngle - arc.startingAngle;
+            if (arc.innerRadius > 0 || Math.abs(Math.abs(sweep) - 2 * Math.PI) > 0.001) {
+              props.arcData = {
+                startingAngle: round4(arc.startingAngle),
+                endingAngle: round4(arc.endingAngle),
+                innerRadius: round4(arc.innerRadius),
+                // Degrees clockwise from 12 o'clock, ready for CSS conic-gradient
+                startDeg: round2(arc.startingAngle * 180 / Math.PI + 90),
+                sweepDeg: round2(sweep * 180 / Math.PI)
+              };
+            }
+          }
+        } catch (e) {}
+        try {
+          if (props.strokes) {
+            if (n.strokeAlign) props.strokeAlign = n.strokeAlign;
+            if (n.dashPattern && n.dashPattern.length) props.dashPattern = n.dashPattern.slice();
+            if (n.strokeCap && n.strokeCap !== 'NONE' && n.strokeCap !== figma.mixed) props.strokeCap = n.strokeCap;
+          }
+        } catch (e) {}
+        try {
+          if (n.constraints && (n.constraints.horizontal !== 'MIN' || n.constraints.vertical !== 'MIN')) props.constraints = n.constraints;
+        } catch (e) {}
+        try { if (n.blendMode && n.blendMode !== 'PASS_THROUGH' && n.blendMode !== 'NORMAL') props.blendMode = n.blendMode; } catch (e) {}
 
         return props;
       }
 
+      function round2(v) { return Math.round(v * 100) / 100; }
+      function round4(v) { return Math.round(v * 10000) / 10000; }
+
+      // Icons and other pure vector art are exported as SVG markup instead of
+      // a tree of VECTOR nodes, which carry no path data and cannot be rebuilt.
+      var exportSvg = msg.exportSvg !== false;
+      var exportImages = !!msg.exportImages;
+      var imageHashes = {};
+      var IMAGE_BYTES_LIMIT = 40 * 1024 * 1024;
+      var SVG_LIMIT = 200, SVG_MAX_BYTES = 40000, SVG_MAX_SIZE = 512;
+      var svgCount = 0, svgSkipped = 0;
+      var VECTOR_TYPES = { VECTOR: 1, BOOLEAN_OPERATION: 1, STAR: 1, POLYGON: 1, LINE: 1 };
+      // Icon fonts (SF Symbols etc.) live in the Unicode private-use areas. The
+      // font is not on the web, so such text is exported as vector art too.
+      var GLYPH_ONLY = /^[\s\uE000-\uF8FF\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]+$/u;
+      function isGlyphText(n) {
+        if (n.type !== 'TEXT') return false;
+        try { var t = n.characters; return !!t && /\S/.test(t) && GLYPH_ONLY.test(t); } catch (e) { return false; }
+      }
+      function isVectorArt(n) {
+        if (VECTOR_TYPES[n.type] || isGlyphText(n)) return true;
+        if ((n.type === 'FRAME' || n.type === 'GROUP' || n.type === 'INSTANCE' || n.type === 'COMPONENT') && n.children && n.children.length) {
+          if (n.width > SVG_MAX_SIZE || n.height > SVG_MAX_SIZE) return false;
+          for (var vi2 = 0; vi2 < n.children.length; vi2++) {
+            var c = n.children[vi2];
+            if (!c.visible) continue;
+            if (VECTOR_TYPES[c.type] || isGlyphText(c)) continue;
+            if ((c.type === 'GROUP' || c.type === 'FRAME') && isVectorArt(c)) continue;
+            return false;
+          }
+          return true;
+        }
+        return false;
+      }
+
       // Recursive tree walker
-      function walkNode(n, currentDepth) {
+      async function walkNode(n, currentDepth) {
         var nodeData = {
           id: n.id,
           name: n.name,
@@ -2018,12 +2123,41 @@ figma.ui.onmessage = async (msg) => {
           nodeData[propKeys[pk]] = props[propKeys[pk]];
         }
 
+        // Vector art -> SVG markup (children are not walked: they hold no path data)
+        if (exportSvg && isVectorArt(n)) {
+          if (svgCount < SVG_LIMIT) {
+            try {
+              var svgText = await n.exportAsync({ format: 'SVG_STRING' });
+              if (svgText.length <= SVG_MAX_BYTES) {
+                nodeData.svg = svgText;
+                svgCount++;
+                if (isGlyphText(n) || (n.children && n.children.some(isGlyphText))) nodeData.glyphIcon = true;
+                // The SVG covers the render bounds (effects included, empty box space excluded),
+                // which can differ from the node box. Tell the caller where to put it.
+                try {
+                  var rb = n.absoluteRenderBounds, bb = n.absoluteBoundingBox;
+                  if (rb && bb && (Math.abs(rb.x - bb.x) > 0.01 || Math.abs(rb.y - bb.y) > 0.01)) {
+                    nodeData.svgOffset = { x: round2(rb.x - bb.x), y: round2(rb.y - bb.y) };
+                  }
+                } catch (e) {}
+                if (n.children) nodeData.childCount = n.children.length;
+                return nodeData;
+              }
+              nodeData._svgTooLarge = svgText.length;
+            } catch (e) {
+              nodeData._svgError = e && e.message ? e.message : String(e);
+            }
+          } else {
+            svgSkipped++;
+          }
+        }
+
         // Recurse into children
         if (n.children && currentDepth < maxDepth) {
           nodeData.children = [];
           for (var i = 0; i < n.children.length; i++) {
             try {
-              nodeData.children.push(walkNode(n.children[i], currentDepth + 1));
+              nodeData.children.push(await walkNode(n.children[i], currentDepth + 1));
             } catch (e) {
               // Skip inaccessible slot sublayers
             }
@@ -2037,8 +2171,28 @@ figma.ui.onmessage = async (msg) => {
         return nodeData;
       }
 
-      var result = walkNode(rootNode, 0);
+      var result = await walkNode(rootNode, 0);
       result._variableMapSize = Object.keys(varNameMap).length;
+      result._svgExported = svgCount;
+      if (exportImages) {
+        // Original bytes by hash: works for layers clipped out of view (exportAsync
+        // returns an empty image for those) and keeps the full resolution.
+        var images = {}, total = 0, skipped = 0;
+        var hashes = Object.keys(imageHashes);
+        for (var hi = 0; hi < hashes.length; hi++) {
+          try {
+            var img = figma.getImageByHash(hashes[hi]);
+            if (!img) continue;
+            var bytes = await img.getBytesAsync();
+            if (total + bytes.length > IMAGE_BYTES_LIMIT) { skipped++; continue; }
+            total += bytes.length;
+            images[hashes[hi]] = figma.base64Encode(bytes);
+          } catch (e) { skipped++; }
+        }
+        result._images = images;
+        if (skipped) result._imagesSkipped = skipped;
+      }
+      if (svgSkipped) result._svgSkipped = svgSkipped;
       result._maxDepthUsed = (maxDepth === Infinity) ? 'unlimited' : maxDepth;
 
       // figma.mixed is a Symbol; it cannot cross figma.ui.postMessage
@@ -2258,8 +2412,18 @@ figma.ui.onmessage = async (msg) => {
       var component = null;
       var instance = null;
 
-      // Try published library first (by key), then fall back to local component (by nodeId)
-      if (msg.componentKey) {
+      // A nodeId that points at a local component wins: looking it up is
+      // instant, while importing an unpublished key waits out its 15s
+      // timeouts (twice) and outlived the server's request, so callers saw a
+      // timeout and the instance still appeared afterwards.
+      var localMatch = false;
+      if (msg.nodeId) {
+        var localNode = await figma.getNodeByIdAsync(msg.nodeId);
+        localMatch = !!localNode && (localNode.type === 'COMPONENT' || localNode.type === 'COMPONENT_SET');
+      }
+
+      // Otherwise try the published library (by key), then the nodeId fallback below.
+      if (msg.componentKey && !localMatch) {
         // Try importComponentByKeyAsync first (for COMPONENT nodes)
         try {
           var importResult = await Promise.race([
@@ -2601,6 +2765,11 @@ figma.ui.onmessage = async (msg) => {
         variantNodes.push(base);
         for (var ci2 = 1; ci2 < combos.length; ci2++) {
           var clone = base.clone();
+          // clone() lands on the current page; keep it beside the base so
+          // baseX/baseY (relative to the base's parent) mean the same thing.
+          if (base.parent && base.parent !== figma.currentPage && typeof base.parent.appendChild === 'function') {
+            base.parent.appendChild(clone);
+          }
           clone.name = comboName(combos[ci2], axisOrder);
           clone.x = baseX;
           clone.y = baseY + ci2 * stepY;
@@ -2666,11 +2835,18 @@ figma.ui.onmessage = async (msg) => {
       }
 
       // Resolve the parent — combineAsVariants REQUIRES a parent, and the set is
-      // created inside it. Fall back to the current page.
+      // created inside it. Without parentId, stay where the components already
+      // are (a section or frame); fall back to the current page.
+      var canHoldSet = function (n) {
+        return n && typeof n.appendChild === 'function' && n.type !== 'COMPONENT' && n.type !== 'COMPONENT_SET' && n.type !== 'INSTANCE';
+      };
       var setParent = figma.currentPage;
+      if (!msg.parentId && variantNodes.length && canHoldSet(variantNodes[0].parent)) {
+        setParent = variantNodes[0].parent;
+      }
       if (msg.parentId) {
         var requestedParent = await figma.getNodeByIdAsync(msg.parentId);
-        if (requestedParent && typeof requestedParent.appendChild === 'function' && requestedParent.type !== 'COMPONENT' && requestedParent.type !== 'COMPONENT_SET' && requestedParent.type !== 'INSTANCE') {
+        if (canHoldSet(requestedParent)) {
           setParent = requestedParent;
         } else {
           setWarnings.push('parentId "' + msg.parentId + '" not found or cannot contain a component set; created on the current page instead');
@@ -2826,7 +3002,7 @@ figma.ui.onmessage = async (msg) => {
       // Build category lookup map
       var categoryMap = {};
       for (var ci = 0; ci < categories.length; ci++) {
-        categoryMap[categories[ci].id] = categories[ci].name;
+        categoryMap[categories[ci].id] = categories[ci].label;
       }
 
       // Helper to extract annotations from a single node
@@ -3023,7 +3199,8 @@ figma.ui.onmessage = async (msg) => {
       console.log('🌉 [Desktop Bridge] Fetching annotation categories');
 
       var categories = await figma.annotations.getAnnotationCategoriesAsync();
-      var result = categories.map(function(c) { return { id: c.id, name: c.name }; });
+      // Categories expose label/color/isPreset (getters, so not in Object.keys); there is no .name.
+      var result = categories.map(function(c) { return { id: c.id, name: c.label, label: c.label, color: c.color, isPreset: c.isPreset }; });
 
       console.log('🌉 [Desktop Bridge] Found ' + result.length + ' annotation categories');
 
@@ -3846,7 +4023,18 @@ figma.ui.onmessage = async (msg) => {
         throw new Error('Node type ' + node.type + ' does not support cloning');
       }
 
+      // clone() always lands on the current page: put the copy back next to
+      // the original (next slot in auto layout, otherwise offset by 20px).
+      var cloneParent = node.parent;
+      var box = node.absoluteTransform;
       var clonedNode = node.clone();
+      var placed = false;
+      if (cloneParent && 'insertChild' in cloneParent && cloneParent.type !== 'INSTANCE') {
+        try { cloneParent.insertChild(cloneParent.children.indexOf(node) + 1, clonedNode); placed = true; } catch (e) {}
+      }
+      var inFlow = placed && 'layoutMode' in cloneParent && cloneParent.layoutMode !== 'NONE' && clonedNode.layoutPositioning !== 'ABSOLUTE';
+      if (placed && !inFlow) { clonedNode.x = node.x + 20; clonedNode.y = node.y + 20; }
+      if (!placed) { clonedNode.x = box[0][2] + 20; clonedNode.y = box[1][2] + 20; }
 
       console.log('🌉 [Desktop Bridge] Node cloned:', clonedNode.id);
 
@@ -4167,7 +4355,8 @@ figma.ui.onmessage = async (msg) => {
       }
 
       // Cap scale so the longest exported side doesn't exceed the AI processing ceiling
-      if (nodeWidth > 0 && nodeHeight > 0) {
+      // (skipped when the caller saves the file for pixel comparison)
+      if (nodeWidth > 0 && nodeHeight > 0 && !msg.fullResolution) {
         var longestSide = Math.max(nodeWidth, nodeHeight);
         var exportedLongest = longestSide * scale;
         if (exportedLongest > AI_MAX_DIMENSION) {

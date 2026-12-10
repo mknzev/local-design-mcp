@@ -610,9 +610,14 @@ describe("Design System Kit Tool", () => {
 
 			const data = JSON.parse(result.content[0].text);
 
-			// Compact: tokens collections should be empty (only summary kept)
+			// Compact: collections keep name, modes and size; variables are dropped
 			if (data.tokens) {
-				expect(data.tokens.collections).toEqual([]);
+				for (const c of data.tokens.collections) {
+					expect(c.variables).toEqual([]);
+					expect(typeof c.name).toBe("string");
+					expect(typeof c.variableCount).toBe("number");
+				}
+				expect(data.tokens.collections.length).toBeGreaterThan(0);
 				expect(data.tokens.summary).toBeDefined();
 			}
 

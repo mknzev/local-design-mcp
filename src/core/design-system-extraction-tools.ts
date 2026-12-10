@@ -188,7 +188,9 @@ export function registerDesignSystemExtractionTools(server: McpServer): void {
 							name: c.name,
 							file: c.file,
 							classification: c.classification,
-							usage: c.usage.tagCount + c.usage.importCount,
+							// Call sites, not call sites + imports (8 <Button> tags in 4 files read as 12).
+							usage: c.usage.tagCount,
+							importedBy: c.usage.importCount,
 							props: c.props.length,
 						})),
 						duplicateGroups: analysis.duplicateGroups.slice(0, 20),
@@ -637,27 +639,39 @@ export function registerDesignSystemExtractionTools(server: McpServer): void {
 				// Local import closure (depth 1): relative imports to follow.
 				const localImports: string[] = [];
 				const cssModuleImports: string[] = [];
-				const importRe = /import\s+[^'"]*from\s+['"](\.[^'"]+)['"]/g;
+				// Both `import x from './x'` and side-effect `import './Button.css'`.
+				const importRe = /import\s+(?:[^'"]*from\s+)?['"](\.[^'"]+)['"]/g;
 				let m: RegExpExecArray | null;
 				while ((m = importRe.exec(source)) !== null) {
 					const spec = m[1];
 					const abs = resolve(dirname(absFile), spec);
-					if (/\.(module\.)?(css|scss)$/.test(spec))
-						cssModuleImports.push(spec);
+					if (/\.(module\.)?(css|scss)$/.test(spec)) cssModuleImports.push(spec);
 					else localImports.push(abs);
 				}
 
 				// Style touchpoints.
 				const classNames = new Set<string>();
-				const classRe = /class(?:Name)?\s*=\s*(?:"([^"]+)"|'([^']+)')/g;
+				// Plain strings and template literals (`btn btn-${variant}` keeps "btn"
+				// and the "btn-" prefix, marked with a trailing *).
+				const classRe = /class(?:Name)?\s*=\s*\{?\s*(?:"([^"]+)"|'([^']+)'|`([^`]+)`)/g;
 				while ((m = classRe.exec(source)) !== null) {
-					for (const cls of (m[1] ?? m[2]).split(/\s+/)) {
-						if (cls && classNames.size < 80) classNames.add(cls);
+					const raw = (m[1] ?? m[2] ?? m[3]).replace(/\$\{[^}]*\}/g, "*");
+					for (const cls of raw.split(/\s+/)) {
+						if (cls && cls !== "*" && classNames.size < 80) classNames.add(cls);
 					}
 				}
+				// Custom properties the component uses: in its own source and in the
+				// stylesheets it imports (where they almost always are).
 				const customProps = new Set<string>();
 				const varRe = /var\(\s*(--[\w-]+)/g;
-				while ((m = varRe.exec(source)) !== null) customProps.add(m[1]);
+				const styleSources = [source];
+				for (const spec of cssModuleImports) {
+					try { styleSources.push(readFileSync(resolve(dirname(absFile), spec), "utf8")); } catch { /* missing stylesheet: skip */ }
+				}
+				for (const text of styleSources) {
+					varRe.lastIndex = 0;
+					while ((m = varRe.exec(text)) !== null) customProps.add(m[1]);
+				}
 
 				return ok({
 					component: {

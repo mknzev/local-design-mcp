@@ -2,6 +2,7 @@
 <html>
 <head>
   <meta charset="UTF-8">
+  <!-- DESKTOP_CRYPTO_BUNDLE -->
   <style>
     * {
       box-sizing: border-box;
@@ -146,6 +147,57 @@
     .cta-btn:hover {
       background: var(--figma-color-bg-secondary, #383838);
     }
+
+    /* ===== Local pairing form (code input + Connect, status line below) ===== */
+    #local-pair-form {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-items: stretch;
+    }
+    #local-pair-form.hidden { display: none; }
+
+    #local-pair-code {
+      flex: 1;
+      min-width: 0;
+      background: var(--figma-color-bg, #2c2c2c);
+      border: 1px solid var(--figma-color-border, #4a4a4a);
+      border-radius: 3px;
+      color: var(--figma-color-text, rgba(255, 255, 255, 0.9));
+      font-family: monospace;
+      font-size: 11px;
+      padding: 3px 5px;
+    }
+    #local-pair-code::placeholder {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      font-size: 10px;
+      color: var(--figma-color-text-secondary, rgba(255, 255, 255, 0.3));
+    }
+    #local-pair-code[hidden] { display: none; }
+
+    #local-pair-submit {
+      flex-shrink: 0;
+      background: var(--figma-color-bg-brand, #0d99ff);
+      color: #fff;
+      border: none;
+      border-radius: 3px;
+      font-family: inherit;
+      font-size: 10px;
+      font-weight: 500;
+      padding: 4px 10px;
+      cursor: pointer;
+    }
+    #local-pair-submit:disabled { opacity: 0.5; cursor: default; }
+    #local-pair-submit[hidden] { display: none; }
+
+    #local-pair-status {
+      flex-basis: 100%;
+      padding-left: 17px; /* same column as the status text */
+      font-size: 9px;
+      line-height: 1.4;
+      color: var(--figma-color-text-secondary, rgba(255, 255, 255, 0.5));
+    }
+    #local-pair-status:empty { display: none; }
 
     /* ===== Status meta line — connection count + proof of life ===== */
     .status-meta {
@@ -466,17 +518,23 @@
     <div class="row-top">
       <div class="status-pill">
         <div class="status-indicator loading" id="status-dot" aria-hidden="true"></div>
-        <span id="status-state" role="status" aria-live="polite">Looking for your AI app…</span>
+        <span id="status-state" role="status" aria-live="polite">Enter the local pairing code</span>
       </div>
       <!-- CTA starts hidden; the first state reconcile shows it with an honest label -->
       <button class="cta-btn" id="cta-btn" onclick="toggleLocalConnection()" style="display:none">Pause</button>
-      <button class="icon-btn" id="cloud-icon" onclick="toggleCloudPair()" title="Cloud pairing" aria-label="Cloud pairing" aria-expanded="false">
+      <button class="icon-btn" id="cloud-icon" style="display:none" onclick="toggleCloudPair()" title="Cloud pairing" aria-label="Cloud pairing" aria-expanded="false">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
           <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>
         </svg>
       </button>
       <button class="icon-btn" id="expand-btn" onclick="toggleSubToolbar()" title="Show options" aria-label="Show options" aria-expanded="false">+</button>
     </div>
+
+    <form id="local-pair-form">
+      <input id="local-pair-code" type="password" autocomplete="off" placeholder="Local pairing code" aria-label="Local pairing code" required>
+      <button type="submit" id="local-pair-submit">Connect</button>
+      <div id="local-pair-status" role="status"></div>
+    </form>
 
     <!-- Status meta — connection count + proof of life (shown when connected) -->
     <div class="status-meta" id="status-meta">
@@ -580,10 +638,10 @@
         text = 'Something broke';
       } else if (paused) {
         dotClass = 'paused';
-        text = 'Paused — AI can\'t make changes';
+        text = 'Paused';
       } else if (live >= 1) {
         dotClass = 'active';
-        text = 'Connected — AI can work in this file';
+        text = 'Connected';
       } else if (scanning) {
         dotClass = 'loading';
         text = 'Looking for your AI app…';
@@ -595,7 +653,18 @@
       }
       dot.className = 'status-indicator' + (dotClass ? ' ' + dotClass : '');
       stateText.textContent = text;
-      stateText.title = text; // full sentence survives ellipsis truncation
+      stateText.title = paused ? 'Paused — AI can\'t make changes'
+        : (live >= 1 && !bridgeError) ? 'Connected — AI can work in this file' : text;
+
+      // The pairing form is only useful while nothing is connected.
+      var pairFormEl = document.getElementById('local-pair-form');
+      if (pairFormEl) {
+        var hideForm = live >= 1;
+        if (pairFormEl.classList.contains('hidden') !== hideForm) {
+          pairFormEl.classList.toggle('hidden', hideForm);
+          if (typeof autoResize === 'function') autoResize();
+        }
+      }
 
       var hint = document.getElementById('status-error-hint');
       if (hint) hint.style.display = bridgeError ? 'block' : 'none';
@@ -939,6 +1008,7 @@
       if (options) {
         if (options.format) params.format = options.format;  // PNG, JPG, SVG
         if (options.scale) params.scale = options.scale;      // 1, 2, 4, etc.
+        if (options.fullResolution) params.fullResolution = true;
       }
       return window.sendPluginCommand('CAPTURE_SCREENSHOT', params, 30000)
         .catch(function(err) { return { success: false, error: err.message || String(err) }; });
@@ -1000,11 +1070,13 @@
     };
 
     // Deep component extraction (full visual props, tokens, interactions at every level)
-    window.deepGetComponent = (nodeId, depth) => {
+    window.deepGetComponent = (nodeId, depth, exportSvg, exportImages) => {
       return window.sendPluginCommand('DEEP_GET_COMPONENT', {
         nodeId: nodeId,
-        depth: (depth === undefined || depth === null) ? 10 : depth
-      }, (typeof depth === 'number' && depth <= 0) ? 120000 : 30000)
+        depth: (depth === undefined || depth === null) ? 10 : depth,
+        exportSvg: exportSvg !== false,
+        exportImages: !!exportImages
+      }, ((typeof depth === 'number' && depth <= 0) || exportImages) ? 120000 : 30000)
         .catch(function(err) { return { success: false, error: err.message || String(err) }; });
     };
 
@@ -1040,13 +1112,10 @@
     // ============================================================================
     (function() {
       // Port range for multi-instance support (matches server's port-discovery.ts)
-      var WS_PORT_RANGE_START = 9223;
-      var WS_PORT_RANGE_END = 9232;
 
       // Multi-connection state: plugin connects to ALL active MCP servers
       // so that every Claude tab/CLI instance gets Figma access.
       var activeConnections = []; // Array of { port, ws, serverVersion?, serverInfo? }
-      var isScanning = false;
 
       // Backward-compat: ws and wsConnected reflect "at least one connection"
       var ws = null;
@@ -1218,7 +1287,7 @@
         },
         // Deep component extraction — full visual tree with tokens and interactions
         'DEEP_GET_COMPONENT': function(params) {
-          return window.deepGetComponent(params.nodeId, params.depth);
+          return window.deepGetComponent(params.nodeId, params.depth, params.exportSvg, params.exportImages);
         },
         // Annotation tools — forward to plugin code.js
         'GET_ANNOTATIONS': function(params) {
@@ -1233,26 +1302,11 @@
       };
 
       /**
-       * Check if we already have a connection to a specific port.
-       */
-      function isPortConnected(port) {
-        for (var i = 0; i < activeConnections.length; i++) {
-          if (activeConnections[i].port === port && activeConnections[i].ws.readyState === 1) {
-            return true;
-          }
-        }
-        return false;
-      }
-
-      /**
        * Remove a connection from the active list and update compat state.
        */
       function removeConnection(port) {
         activeConnections = activeConnections.filter(function(c) { return c.port !== port; });
         updateCompatState();
-        // Re-pace the health discovery loop: dropping to zero connections
-        // switches it to the fast (3s) cadence immediately.
-        scheduleDiscovery();
       }
 
       /**
@@ -1297,162 +1351,81 @@
           .catch(function() { /* non-critical */ });
       }
 
-      /**
-       * Scan the port range and connect to ALL active MCP servers.
-       * Each server (e.g., Chat tab on 9223, Code tab on 9224) gets its own
-       * independent WebSocket connection so every Claude instance has Figma access.
-       * Falls back to retry with backoff if no servers found at all.
-       */
-      // Maximum scan attempts on initial load (prevents infinite error loops).
-      // After connecting, disconnect-triggered retries have their own limit.
-      var initialScanAttempts = 0;
-      var MAX_INITIAL_SCANS = 3;
-      // Set true only when the user clicks Pause. Suppresses the health
-      // discovery loop so a deliberate pause is not undone automatically.
       var userPaused = false;
-
-      function wsScanAndConnect() {
-        if (isScanning) return;
-        isScanning = true;
-
-        var portsToTry = [];
-        for (var p = WS_PORT_RANGE_START; p <= WS_PORT_RANGE_END; p++) {
-          if (!isPortConnected(p)) portsToTry.push(p);
-        }
-
-        if (portsToTry.length === 0) { isScanning = false; return; }
-
-        console.log('[MCP Bridge] Scanning ports ' + WS_PORT_RANGE_START + '-' + WS_PORT_RANGE_END + ' for MCP servers...');
-
-        var foundAny = false;
-        var pending = portsToTry.length;
-
-        portsToTry.forEach(function(port) {
-          try {
-            var testWs = new WebSocket('ws://localhost:' + port);
-
-            var timeout = setTimeout(function() {
-              if (testWs.readyState !== 1) testWs.close();
-            }, 3000);
-
-            testWs.onopen = function() {
-              clearTimeout(timeout);
-              foundAny = true;
-              activeConnections.push({ port: port, ws: testWs });
-              updateCompatState();
-              console.log('[MCP Bridge] WebSocket connected to port ' + port + ' (' + activeConnections.length + ' server(s) total)');
-              attachWsHandlers(testWs, port);
-              initializeConnection(testWs, port);
-              pending--;
-              if (pending <= 0) {
-                isScanning = false;
-              }
-            };
-
-            testWs.onerror = function() {
-              clearTimeout(timeout);
-            };
-
-            testWs.onclose = function() {
-              clearTimeout(timeout);
-              pending--;
-              if (pending <= 0) {
-                isScanning = false;
-                // Retry with backoff if no servers found, up to MAX_INITIAL_SCANS
-                if (!foundAny && activeConnections.length === 0) {
-                  // Fast burst on load: a couple of quick retries with backoff.
-                  // Once the burst exhausts we STOP re-arming here — the HTTP
-                  // /health discovery loop takes over and keeps probing quietly
-                  // (fetch to a closed port rejects catchably, no console spam),
-                  // so a server that starts AFTER the plugin still connects
-                  // without a restart.
-                  if (initialScanAttempts < MAX_INITIAL_SCANS) {
-                    initialScanAttempts++;
-                    if (initialScanAttempts < MAX_INITIAL_SCANS) {
-                      var delay = 3000 * initialScanAttempts; // 3s, 6s
-                      console.log('[MCP Bridge] No servers found, retry ' + initialScanAttempts + '/' + MAX_INITIAL_SCANS + ' in ' + (delay/1000) + 's');
-                      setTimeout(wsScanAndConnect, delay);
-                    } else {
-                      console.log('[MCP Bridge] No MCP server yet — health discovery keeps probing every ' + (DISCOVERY_IDLE_MS/1000) + 's until one appears (no restart needed).');
-                    }
-                  }
-                }
-              }
-            };
-          } catch (e) {
-            pending--;
-          }
-        });
+      var pairingSocket = null;
+      var pairForm = document.getElementById('local-pair-form');
+      var pairInput = document.getElementById('local-pair-code');
+      var pairStatus = document.getElementById('local-pair-status');
+      var desktopKey = '__FIGMA_DESKTOP_INSTALL_KEY__';
+      var managedDesktop = /^[0-9a-f]{64}$/.test(desktopKey);
+      window.__wsManagedDesktop = managedDesktop;
+      if (managedDesktop) {
+        pairInput.hidden = true;
+        pairInput.required = false;
+        // The Connect button in the top row does the same job.
+        document.getElementById('local-pair-submit').hidden = true;
+        pairStatus.textContent = 'Start the server in Figma MCP Desktop, then click Connect.';
       }
 
-      /**
-       * Reconnect a specific port that disconnected.
-       * Tries the same port once (server may have just restarted); anything
-       * slower is picked up by the /health discovery loop.
-       */
-      function wsReconnectPort(port) {
-        if (port === 'cloud') {
-          // The cloud connection is a wss:// relay, not a localhost port —
-          // 'ws://localhost:cloud' is an invalid URL. Re-dial through the
-          // cloud code (correct URL + its own bounded retry/give-up).
-          if (typeof window.__cloudReconnect === 'function') window.__cloudReconnect();
+      pairForm.addEventListener('submit', function(event) {
+        event.preventDefault();
+        if (pairingSocket || activeConnections.length) return;
+        var port, protocols, expectedProof;
+        if (managedDesktop) {
+          pairForm.querySelector('button').disabled = true;
+          try {
+            var hex = bytes => Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+            var key = Uint8Array.from(desktopKey.match(/../g), byte => parseInt(byte, 16));
+            var challenge = Date.now() + '.' + hex(crypto.getRandomValues(new Uint8Array(16)));
+            var proof = role => hex(figmaDesktopCrypto.hmacSha256(key, new TextEncoder().encode('figma-desktop-v1:' + role + ':' + challenge)));
+            port = 9232;
+            protocols = ['figma-desktop-v1', challenge + '.' + proof('client')];
+            expectedProof = proof('server');
+          } catch (error) {
+            pairStatus.textContent = 'Local authentication is unavailable in this Figma window.';
+            return;
+          } finally {
+            pairForm.querySelector('button').disabled = false;
+          }
+        } else {
+        var code = /^(922[3-9]|923[0-2])-([0-9a-f]{32})([0-9a-f]{32})$/.exec(pairInput.value.trim());
+        pairInput.value = '';
+        if (!code) {
+          pairStatus.textContent = 'Paste the pairing code from the local MCP server.';
           return;
         }
-        if (userPaused || isPortConnected(port)) return;
-        try {
-          var testWs = new WebSocket('ws://localhost:' + port);
-          var timeout = setTimeout(function() {
-            if (testWs.readyState !== 1) testWs.close();
-          }, 2000);
 
-          testWs.onopen = function() {
-            clearTimeout(timeout);
-            activeConnections.push({ port: port, ws: testWs });
-            updateCompatState();
-            console.log('[MCP Bridge] Reconnected to port ' + port + ' (' + activeConnections.length + ' server(s) total)');
-            attachWsHandlers(testWs, port);
-            initializeConnection(testWs, port);
-          };
-
-          testWs.onerror = function() {
-            clearTimeout(timeout);
-          };
-        } catch (e) {
-          // Port gone — the discovery loop will find it if it comes back
+          port = Number(code[1]);
+          protocols = ['figma-local-v1', 'pair-' + code[2]];
+          expectedProof = code[3];
         }
-      }
-
-      /**
-       * Connect directly to a port the /health probe just verified is OUR
-       * server. Same attach path as the scan, plus the server version the
-       * probe reported (stored on the connection for display/diagnostics).
-       */
-      function wsConnectToPort(port, serverVersion) {
-        if (userPaused || isPortConnected(port)) return;
-        try {
-          var testWs = new WebSocket('ws://localhost:' + port);
-          var timeout = setTimeout(function() {
-            if (testWs.readyState !== 1) testWs.close();
-          }, 3000);
-
-          testWs.onopen = function() {
-            clearTimeout(timeout);
-            var conn = { port: port, ws: testWs };
-            if (serverVersion) conn.serverVersion = serverVersion;
-            activeConnections.push(conn);
-            updateCompatState();
-            console.log('[MCP Bridge] WebSocket connected to port ' + port + (serverVersion ? ' (server v' + serverVersion + ')' : '') + ' (' + activeConnections.length + ' server(s) total)');
-            attachWsHandlers(testWs, port);
-            initializeConnection(testWs, port);
-          };
-
-          testWs.onerror = function() {
-            clearTimeout(timeout);
-          };
-        } catch (e) {
-          // ignore — next discovery pass will retry
-        }
-      }
+        var socket = new WebSocket('ws://localhost:' + port, protocols);
+        pairingSocket = socket;
+        pairStatus.textContent = 'Verifying local server…';
+        var timeout = setTimeout(function() { socket.close(); }, 4000);
+        socket.onclose = function() {
+          clearTimeout(timeout);
+          pairingSocket = null;
+          pairStatus.textContent = managedDesktop ? 'Connection failed. Check Figma MCP Desktop.' : 'Pairing failed. Restart the MCP server for a new code.';
+        };
+        socket.onmessage = function(event) {
+          var hello;
+          try { hello = JSON.parse(event.data); } catch (error) { socket.close(); return; }
+          if (socket.protocol !== protocols[0] || hello?.type !== 'SERVER_HELLO' ||
+              hello.data?.pairingProof !== expectedProof) {
+            socket.close();
+            return;
+          }
+          clearTimeout(timeout);
+          pairingSocket = null;
+          userPaused = false;
+          pairStatus.textContent = 'Paired with the local MCP server.';
+          activeConnections.push({ port: port, ws: socket });
+          updateCompatState();
+          attachWsHandlers(socket, port);
+          initializeConnection(socket, port);
+        };
+      });
 
       /**
        * Attach message/close/error handlers to an established WebSocket connection.
@@ -1526,7 +1499,7 @@
           // One immediate same-port retry covers fast same-port server
           // restarts; anything slower is picked up by the /health discovery
           // loop, so the old capped retry-with-backoff dance is gone.
-          setTimeout(function() { wsReconnectPort(port); }, 1000);
+          pairStatus.textContent = managedDesktop ? 'Disconnected. Click Connect to reconnect.' : 'Disconnected. Restart the MCP server for a new code.';
         };
 
         activeWs.onerror = function() {
@@ -1616,111 +1589,23 @@
         activeConnections = [];
         ws = null;
         wsConnected = false;
-        // Reset scan state so a future Resume gets a clean retry budget.
-        isScanning = false;
-        initialScanAttempts = 0;
-        // Deliberate user pause — keep discovery quiet until Resume.
+        if (pairingSocket) pairingSocket.close();
         userPaused = true;
-      };
-
-      window.__wsScanAndConnect = wsScanAndConnect;
-
-      // Manual (re)connect from the UI: clear any pause, refresh the retry budget
-      // so the user gets the responsive fast burst again, then scan.
-      window.__wsManualScan = function() {
-        userPaused = false;
-        initialScanAttempts = 0;
-        wsScanAndConnect();
+        pairStatus.textContent = managedDesktop ? 'Paused. Click Resume to reconnect.' : 'Disconnected. Restart the MCP server for a new code.';
       };
 
       window.__wsIsPaused = function() { return userPaused; };
-      window.__wsIsScanning = function() { return isScanning; };
-      // The health discovery loop is armed whenever the user hasn't paused —
-      // used by the status pill to show "Looking for your AI app…" honestly.
-      window.__wsIsDiscoveryActive = function() { return !userPaused; };
-
-      // ======================================================================
-      // HTTP /health DISCOVERY LOOP — replaces the old zero-connection-gated
-      // WS watchdog. fetch() to a closed port rejects catchably with NO
-      // console spam (unlike new WebSocket()), so this can run always-on:
-      //   - every 3s while zero connections (fast attach after server start)
-      //   - every 10s while connected (catches a restarted instance among
-      //     live ones — previously a permanent dead end)
-      // A port only gets a WS dial after its /health response matches OUR
-      // server's payload shape ({status:'ok', version, clients, ...}).
-      // ======================================================================
-      var HEALTH_TIMEOUT_MS = 1500;
-      var DISCOVERY_IDLE_MS = 3000;    // cadence with zero connections
-      var DISCOVERY_STEADY_MS = 10000; // cadence with >=1 connection
-      var discoveryTimer = null;
-      var discoveryInFlight = false;
-
-      function liveConnectionCount() {
-        var n = 0;
-        for (var i = 0; i < activeConnections.length; i++) {
-          if (activeConnections[i].ws.readyState === 1) n++;
+      window.__wsIsScanning = function() { return pairingSocket !== null; };
+      window.__wsManualScan = function() {
+        userPaused = false;
+        if (managedDesktop) {
+          // No code to type: connect straight away.
+          if (typeof pairForm.requestSubmit === 'function') pairForm.requestSubmit();
+          else pairForm.dispatchEvent(new Event('submit', { cancelable: true }));
+        } else {
+          pairInput.focus();
         }
-        return n;
-      }
-
-      function isOurHealthPayload(json) {
-        // Shape served by websocket-server.ts handleHttpRequest()
-        return !!(json && json.status === 'ok' && typeof json.version === 'string' && json.clients !== undefined);
-      }
-
-      function probePortHealth(port) {
-        var opts = {};
-        try {
-          if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-            opts.signal = AbortSignal.timeout(HEALTH_TIMEOUT_MS);
-          }
-        } catch (e) { /* AbortSignal unavailable — fetch just runs untimed */ }
-        return fetch('http://localhost:' + port + '/health', opts)
-          .then(function(res) {
-            if (!res.ok) return null;
-            return res.json().then(function(json) {
-              return isOurHealthPayload(json) ? { port: port, version: json.version } : null;
-            });
-          })
-          .catch(function() { return null; }); // closed port / timeout / non-JSON — all quiet
-      }
-
-      function scheduleDiscovery() {
-        if (discoveryTimer) clearTimeout(discoveryTimer);
-        var delay = liveConnectionCount() > 0 ? DISCOVERY_STEADY_MS : DISCOVERY_IDLE_MS;
-        discoveryTimer = setTimeout(runDiscoveryPass, delay);
-      }
-
-      function runDiscoveryPass() {
-        if (discoveryInFlight) { scheduleDiscovery(); return; }
-        if (userPaused) { scheduleDiscovery(); return; } // never auto-connect while paused
-        var candidates = [];
-        for (var p = WS_PORT_RANGE_START; p <= WS_PORT_RANGE_END; p++) {
-          if (!isPortConnected(p)) candidates.push(p);
-        }
-        if (candidates.length === 0) { scheduleDiscovery(); return; }
-        discoveryInFlight = true;
-        Promise.all(candidates.map(probePortHealth))
-          .then(function(results) {
-            for (var i = 0; i < results.length; i++) {
-              var hit = results[i];
-              if (hit && !userPaused && !isPortConnected(hit.port)) {
-                wsConnectToPort(hit.port, hit.version);
-              }
-            }
-          })
-          .catch(function() { /* individual probes already swallow errors */ })
-          .then(function() {
-            discoveryInFlight = false;
-            scheduleDiscovery();
-          });
-      }
-
-      // Initial scan on load (fast WS burst for instant attach). The discovery
-      // loop then keeps probing forever: fast while disconnected, slow while
-      // connected. Disconnect-triggered same-port retries handle quick drops.
-      wsScanAndConnect();
-      scheduleDiscovery();
+      };
     })();
 
     // ============================================================================
@@ -2138,8 +2023,12 @@
       _ctaBtn.style.display = ''; // markup starts it hidden until first honest state
       if (state === 'on')            { _ctaBtn.textContent = 'Pause';        _ctaBtn.disabled = false; }
       else if (state === 'paused')   { _ctaBtn.textContent = 'Resume';       _ctaBtn.disabled = false; }
-      else if (state === 'reconnect'){ _ctaBtn.textContent = 'Try again';    _ctaBtn.disabled = false; }
+      else if (state === 'reconnect'){ _ctaBtn.textContent = reconnectLabel(); _ctaBtn.disabled = false; }
       else if (state === 'scanning') { _ctaBtn.textContent = 'Connecting…';  _ctaBtn.disabled = true; }
+    }
+
+    function reconnectLabel() {
+      return window.__wsManagedDesktop ? 'Connect' : 'Try again';
     }
 
     function toggleLocalConnection() {
@@ -2153,7 +2042,7 @@
         setCtaState('paused');
         deriveAndRenderStatus();
         logWithHistory('Paused', 'warn');
-      } else if (label === 'Resume' || label === 'Try again') {
+      } else if (label === 'Resume' || label === 'Try again' || label === 'Connect') {
         setCtaState('scanning');
         logWithHistory('Looking for your AI app…', 'info');
         if (typeof window.__wsManualScan === 'function') window.__wsManualScan();
@@ -2181,7 +2070,9 @@
             clearInterval(poller);
             setCtaState('reconnect');
             deriveAndRenderStatus();
-            logWithHistory('Couldn\'t find your AI app. Open Claude (or your AI assistant), then press Try again.', 'error');
+            logWithHistory(window.__wsManagedDesktop
+              ? 'Couldn\'t reach Figma MCP Desktop. Start the server there, then press Connect.'
+              : 'Couldn\'t find your AI app. Open Claude (or your AI assistant), then press Try again.', 'error');
           }
         }, 500);
       }
@@ -2203,7 +2094,7 @@
       } else if (n > 0) {
         if (_ctaBtn.textContent !== 'Pause') setCtaState('on');
       } else {
-        if (_ctaBtn.textContent !== 'Try again') setCtaState('reconnect');
+        if (_ctaBtn.textContent !== reconnectLabel()) setCtaState('reconnect');
       }
       // First reconcile also unhides the button with its honest label.
       if (_ctaBtn.style.display === 'none') _ctaBtn.style.display = '';

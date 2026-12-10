@@ -41,6 +41,7 @@ import { renderGradient } from "./gradient.js";
 import type { Token, TokenDocument, TokenSet, TokenValue } from "../types.js";
 import { bareReference, buildTokenIndex, opaqueLibraryId, referenceTargetPath } from "../alias-resolver.js";
 import type { FormatOptions, FormatResult } from "./index.js";
+import { cssStructuredLiteral } from "./css-literal.js";
 
 export function formatTailwindV4(
   doc: TokenDocument,
@@ -353,6 +354,8 @@ function kebab(s: string): string {
 }
 
 function formatValue(value: unknown, type: string): string {
+  const structured = cssStructuredLiteral(value, type);
+  if (structured !== undefined) return structured;
   if (typeof value === "number") {
     if (type === "dimension") return `${value}px`;
     return String(value);

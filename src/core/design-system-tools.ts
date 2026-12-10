@@ -25,6 +25,8 @@ interface TokenCollection {
 	id: string;
 	name: string;
 	modes: Array<{ modeId: string; name: string }>;
+	/** Set when variables are left out (compact format). */
+	variableCount?: number;
 	variables: Array<{
 		id: string;
 		name: string;
@@ -488,9 +490,17 @@ function compressKit(
 
 	if (compressed.tokens) {
 		if (level === "compact") {
-			// Compact: only summary counts, drop all collections/variables
+			// Compact: keep each collection's name, modes and size, drop the
+			// variables. (It used to drop the collections too, so a file with
+			// tokens looked like it had none.)
 			compressed.tokens = {
-				collections: [],
+				collections: compressed.tokens.collections.map((c) => ({
+					id: c.id,
+					name: c.name,
+					modes: c.modes,
+					variableCount: c.variables.length,
+					variables: [],
+				})),
 				summary: compressed.tokens.summary,
 			};
 		} else if (level === "inventory") {

@@ -84,6 +84,8 @@ import {
 	isFormatImplemented,
 	stripRawColorFromValues,
 	type TokenDocument,
+	type TokenSet,
+	type TokenValue,
 } from "./tokens/index.js";
 
 const logger = createChildLogger({ component: "tokens-tools" });
@@ -125,7 +127,9 @@ APPLY PHASE (full bidirectional sync): toCreate entries create missing collectio
 
 DIFF-AWARE: Default \`strategy: "merge"\` diffs against current Figma state and applies only deltas. The hacked-color scenario — designer edits one hex value in their CSS — produces exactly one Figma API update, not a full collection rewrite. Match priority: Figma variable ID (in \`$extensions["figma-console-mcp"].variableId\`), then exact token path, then value fingerprint.
 
-CONFLICT HANDLING: When BOTH Figma and code changed the same token since the last sync, \`onConflict: "ask"\` (default) surfaces the conflict and writes nothing. Use \`figma-wins\` / \`code-wins\` to auto-resolve, or \`skip\` to leave conflicts alone and proceed with the rest.
+CONFLICT HANDLING: There is no last-sync baseline yet, so two-sided conflicts (Figma and code both changed a token) are NOT detected: applying always writes the code-side value (code wins), and \`onConflict\` is accepted but has no effect. Review the dry-run diff — every toUpdate entry shows the Figma value it replaces — before applying.
+
+MAPPING: \`collectionMapping\` renames input sets to Figma collections, \`modeMapping\` renames input modes, \`prefix\` is stripped from token names. A single-mode set is matched to its collection's only mode automatically (a DTCG file without modes reads as "Default").
 
 DRY-RUN: Default first call after detecting changes is dry-run for safety. The response includes the full diff plan; user confirms, then call again with \`dryRun: false\` (or \`strategy\` other than dry-run) to apply.`;
 
@@ -778,6 +782,9 @@ async function handleImport(
 				"Implicit source-dir reads (when neither `payload` nor `files` is provided)",
 			);
 		}
+		if (args.files?.some((f: unknown) => typeof f === "string" || typeof (f as { content?: unknown }).content !== "string")) {
+			throw cloudModeFsError("`files` entries without `content` (reading token files from disk)");
+		}
 	}
 
 	// 1. Load config + resolve where the source payload(s) live.
@@ -843,6 +850,10 @@ async function handleImport(
 		convertFigmaVariablesToDocument(p, { figmaFileKey: fileKey, mcpVersion: MCP_VERSION }).document;
 	// The file's own variables: a reference to one of them needs no library read.
 	let figmaDoc = convertFigma(figmaPayload);
+	// Apply collectionMapping / modeMapping / prefix (they were accepted but
+	// never applied), and line up a lone mode with a lone Figma mode.
+	parseWarnings.push(...applyImportMappings(merged, figmaDoc, args));
+
 	if (needsLibraryContext(merged, figmaDoc)) {
 		const liveKey = (typeof variableData?.fileKey === "string" && variableData.fileKey) || fileKey;
 		// Every collection's aliases: a token file can point at a library
@@ -1688,7 +1699,7 @@ function describeExportWriteError(err: unknown, fullPath: string): Error {
  *   2. Explicit files array.
  *   3. Config-derived source dir (read every *.tokens.json file).
  */
-function collectInputFiles(
+export function collectInputFiles(
 	args: any,
 	loaded: ReturnType<typeof loadTokensConfig>,
 ): Array<{ path: string; content: string }> {
@@ -1696,7 +1707,14 @@ function collectInputFiles(
 		return [{ path: "<inline>", content: args.payload }];
 	}
 	if (args.files?.length) {
-		return args.files;
+		// A bare path (or {path} without content) is read from disk — the form
+		// figma_ds_verify suggests, which used to fail schema validation.
+		return args.files.map((f: string | { path: string; content?: string }) => {
+			const file = typeof f === "string" ? { path: f } : f;
+			if (typeof file.content === "string") return { path: file.path, content: file.content };
+			if (!existsSync(file.path)) throw new Error(`[figma-console-mcp] Token file not found: ${file.path}`);
+			return { path: file.path, content: readFileSync(file.path, "utf8") };
+		});
 	}
 	if (!loaded) {
 		throw new Error(
@@ -1815,6 +1833,63 @@ export function mergeDocuments(docs: TokenDocument[]): TokenDocument {
  * (round-trip exports in both DTCG dialects must diff as unchanged) and
  * rename classification.
  */
+/**
+ * Rename sets, modes and token names in the parsed code-side document the way
+ * the import arguments ask, before it is diffed against Figma:
+ *   - collectionMapping: input set name → Figma collection name
+ *   - modeMapping: input mode name → Figma mode name
+ *   - prefix: stripped from the start of each token name ("ds-color-x" → "color-x")
+ * A set with a single mode whose collection in Figma also has a single mode
+ * (under another name) is mapped onto it: a DTCG file without modes parses as
+ * "Default", and every value then looked changed against a "Dark" collection.
+ * Returns notes describing what was mapped.
+ */
+export function applyImportMappings(
+  doc: TokenDocument,
+  figmaDoc: TokenDocument,
+  args: { collectionMapping?: Record<string, string>; modeMapping?: Record<string, string>; prefix?: string },
+): string[] {
+  const notes: string[] = [];
+  // Keys match exactly, else ignoring case: a DTCG group "primitives" parses
+  // as set "Primitives" (its originalName), and users write the key they see.
+  const lookup = (map: Record<string, string> | undefined, key: string) => {
+    if (!map) return undefined;
+    if (key in map) return map[key];
+    const hit = Object.keys(map).find((k) => k.toLowerCase() === key.toLowerCase());
+    return hit === undefined ? undefined : map[hit];
+  };
+  const renameModes = (set: TokenSet, map: Record<string, string>) => {
+    set.modes = [...new Set(set.modes.map((m) => lookup(map, m) ?? m))];
+    for (const token of set.tokens) {
+      const values: Record<string, TokenValue> = {};
+      for (const [mode, value] of Object.entries(token.values)) values[lookup(map, mode) ?? mode] = value;
+      token.values = values;
+    }
+  };
+  for (const set of doc.sets) {
+    const mapped = lookup(args.collectionMapping, set.name);
+    if (mapped && mapped !== set.name) {
+      notes.push(`Collection "${set.name}" imported as "${mapped}".`);
+      set.name = mapped;
+    }
+    if (args.modeMapping && Object.keys(args.modeMapping).length) renameModes(set, args.modeMapping);
+    if (args.prefix) {
+      for (const token of set.tokens) {
+        if (token.path[0]?.startsWith(args.prefix)) {
+          const rest = token.path[0].slice(args.prefix.length);
+          token.path = rest ? [rest, ...token.path.slice(1)] : token.path.slice(1);
+        }
+      }
+    }
+    const figmaSet = figmaDoc.sets.find((s) => s.name === set.name);
+    if (figmaSet && figmaSet.modes.length === 1 && set.modes.length === 1 && set.modes[0] !== figmaSet.modes[0]) {
+      notes.push(`Mode "${set.modes[0]}" of "${set.name}" mapped onto its only Figma mode, "${figmaSet.modes[0]}".`);
+      renameModes(set, { [set.modes[0]]: figmaSet.modes[0] });
+    }
+  }
+  return notes;
+}
+
 export function computeDiffPlan(
 	figmaDoc: TokenDocument,
 	codeDoc: TokenDocument,

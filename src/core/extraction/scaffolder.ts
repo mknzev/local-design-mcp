@@ -645,13 +645,26 @@ export function generateIconShowcaseMdx(
 /** Best-effort CSF3 story scaffold from an inventory entry. */
 export function generateStoryScaffold(component: DsComponentEntry): string {
   const name = component.name;
-  const variantProp = component.observedProps
-    ? Object.entries(component.observedProps).find(
-        ([key, values]) =>
-          values.length > 1 &&
-          /^(variant|kind|type|appearance|intent|color|size)$/i.test(key),
-      )
-    : undefined;
+  // Values a variant prop can take: what call sites pass, plus its default and
+  // the string literals in its type. Call sites rarely spell out the default
+  // (<Button> means variant="primary"), so observed values alone often had
+  // just one entry and no variant stories were generated.
+  const variantKey = /^(variant|kind|type|appearance|intent|color|size)$/i;
+  const unquote = (v: string) => v.replace(/^["'`]|["'`]$/g, "");
+  const variantProp = Object.entries({
+    ...Object.fromEntries((component.props ?? []).map((p) => [p.name, [] as string[]])),
+    ...(component.observedProps ?? {}),
+  })
+    .map(([key, observed]): [string, string[]] => {
+      const decl = (component.props ?? []).find((p) => p.name === key);
+      const literals = decl?.type ? [...decl.type.matchAll(/["'`]([^"'`]+)["'`]/g)].map((m) => m[1]) : [];
+      const all = [...(decl?.defaultValue ? [unquote(decl.defaultValue)] : []), ...literals, ...observed];
+      return [key, [...new Set(all)]];
+    })
+    .find(([key, values]) => values.length > 1 && variantKey.test(key));
+  // A required children/label prop needs a value, or the Default story renders empty.
+  const textProp = (component.props ?? []).find((p) => p.required && /^(children|label|text|title)$/.test(p.name));
+  const defaultArgs = textProp ? `{ ${textProp.name}: '${name}' }` : "{}";
 
   if (component.framework === "web-components") {
     const tag = /* elementTag isn't persisted on the entry; use kebab name */ name
@@ -731,7 +744,7 @@ export function generateStoryScaffold(component: DsComponentEntry): string {
     `export default meta;`,
     `type Story = StoryObj<typeof meta>;`,
     ``,
-    `export const Default: Story = { args: {} };`,
+    `export const Default: Story = { args: ${defaultArgs} };`,
   ];
 
   if (variantProp) {
@@ -751,7 +764,7 @@ export function generateStoryScaffold(component: DsComponentEntry): string {
       lines.push(
         ``,
         `export const ${storyName}: Story = {`,
-        `  args: { ${prop}: ${JSON.stringify(value)} },`,
+        `  args: { ${prop}: ${JSON.stringify(value)}${textProp ? `, ${textProp.name}: '${name}'` : ""} },`,
         `};`,
       );
     }

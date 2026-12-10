@@ -93,24 +93,46 @@ function braceBlock(text: string, from: number): string | null {
 /** Parse `interface XProps { ... }` / `type XProps = { ... }` members. */
 function parsePropsBlock(block: string): DsPropEntry[] {
   const props: DsPropEntry[] = [];
-  // Member lines: `name?: type;` — multi-line object types contribute noise
-  // lines that fail the match, which is fine for inventory purposes.
-  const memberRe =
-    /^\s*(?:readonly\s+)?([A-Za-z_$][\w$]*)(\?)?\s*:\s*([^;\n]+)[;,]?\s*$/gm;
-  let m: RegExpExecArray | null;
-  while ((m = memberRe.exec(block)) !== null && props.length < 60) {
-    const type = m[3].trim();
-    props.push({ name: m[1], required: !m[2], type });
+  // Split members on `;`, `,` or newlines at nesting depth 0, so one-line
+  // types (`{ a?: x; b?: y }`) read the same as multi-line ones; nested
+  // object/function types stay inside their member.
+  const members: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let current = "";
+  for (const ch of block) {
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'" || ch === "`") quote = ch;
+    else if ("{([<".includes(ch)) depth++;
+    else if ("})]>".includes(ch)) depth = Math.max(0, depth - 1);
+    if (!quote && depth === 0 && (ch === ";" || ch === "," || ch === "\n")) {
+      members.push(current);
+      current = "";
+    } else current += ch;
+  }
+  members.push(current);
+  const memberRe = /^\s*(?:readonly\s+)?([A-Za-z_$][\w$]*)(\?)?\s*:\s*([\s\S]+?)\s*$/;
+  for (const member of members) {
+    if (props.length >= 60) break;
+    const m = memberRe.exec(member);
+    if (m) props.push({ name: m[1], required: !m[2], type: m[3].trim() });
   }
   return props;
 }
 
 /** Find props for component `name` in its definition file's text. */
-function extractProps(text: string, name: string): DsPropEntry[] {
+export function extractProps(text: string, name: string): DsPropEntry[] {
   const declRe = new RegExp(
     `(?:interface|type)\\s+${name}Props\\b[^{=]*[{=]`,
   );
-  const m = declRe.exec(text);
+  // Also the type the component's own signature names: `function Button({ … }: Props)`.
+  const typedSig = new RegExp(
+    `(?:function\\s+${name}|const\\s+${name}[^=]*=[^(]*)\\(\\s*\\{[^}]*\\}\\s*:\\s*([A-Za-z_$][\\w$]*)`,
+  ).exec(text);
+  const m =
+    declRe.exec(text) ??
+    (typedSig ? new RegExp(`(?:interface|type)\\s+${typedSig[1]}\\b[^{=]*[{=]`).exec(text) : null);
   let props: DsPropEntry[] = [];
   if (m) {
     const block = braceBlock(text, m.index);

@@ -13,18 +13,20 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { createChildLogger } from "./logger.js";
+import { collectWebHints, compactDeepTree, countImageFills, writeDeepAssets } from "./deep-export.js";
 
 const logger = createChildLogger({ component: "deep-component-tools" });
 
 export function registerDeepComponentTools(
 	server: McpServer,
 	getDesktopConnector: () => Promise<any>,
+	options: { isRemoteMode?: boolean } = {},
 ): void {
 	server.registerTool(
 		"figma_get_component_for_development_deep",
 		{
 			description:
-				"Get a deeply nested component tree with full visual properties, resolved design token names, instance references, prototype interactions, and annotations at every level. Uses the Desktop Bridge Plugin API for unlimited depth traversal — essential for complex components like data tables, nested menus, date pickers, and compound form fields where the standard depth-4 REST API tool misses deeper structure. Returns boundVariables resolved to actual token names (not just IDs), mainComponent references for INSTANCE nodes, and reactions for interaction states. Requires Desktop Bridge plugin. For simpler components (depth ≤ 4), use figma_get_component_for_development instead.",
+				"Get a deeply nested component tree with full visual properties, resolved design token names, instance references, prototype interactions, and annotations at every level. Uses the Desktop Bridge Plugin API for unlimited depth traversal — essential for complex components like data tables, nested menus, date pickers, and compound form fields where the standard depth-4 REST API tool misses deeper structure. Returns boundVariables resolved to actual token names (not just IDs), mainComponent references for INSTANCE nodes, and reactions for interaction states. Geometry for layout: every node below the root has x/y relative to its parent (use them for layers outside auto layout), plus rotation, arcData for ring/pie ellipses (with startDeg/sweepDeg for CSS conic-gradient), dashPattern, strokeAlign and constraints. Icons and other pure vector art (including icon-font glyphs such as SF Symbols, flagged glyphIcon) come back as ready SVG markup in `svg` (their VECTOR children are not listed, as they carry no path data); `svgOffset` is where the SVG's top-left sits relative to the node box when they differ (effects, paths smaller than the box). Pass exportSvg: false to skip that. Pass assetsDir to save every image fill (original bytes, deduplicated by hash — works for layers clipped out of view, apply the paint's imageTransform/scaleMode yourself) and every SVG as files; the tree then references them as `file` / `svgFile`. `webHints` lists constructs that need care in CSS (blend modes next to background blur, clipped blurred layers, glyph icons, blur radius mapping). Output is compacted by default (nulls, empty objects and Figma defaults removed). Pass css: true to also get Figma's generated CSS for the node and up to 40 layers. Requires Desktop Bridge plugin. For simpler components (depth ≤ 4), use figma_get_component_for_development instead.",
 			inputSchema: z.object({
 				nodeId: z
 					.string()
@@ -41,9 +43,21 @@ export function registerDeepComponentTools(
 					.boolean()
 					.optional()
 					.describe("Also return Figma's generated CSS (as Dev Mode shows it) for the node and up to 40 of its layers."),
+				exportSvg: z.preprocess(
+					(v) => (v === "false" ? false : v === "true" ? true : v),
+					z.boolean().optional().default(true),
+				).describe("Export icons and other pure vector art (vectors, or frames/groups/instances made only of vectors, up to 512px) as SVG markup in `svg` (default: true). Up to 200 per call."),
+				assetsDir: z
+					.string()
+					.optional()
+					.describe("Local Mode only: directory to write assets into (created if missing). Image fills go to images/<hash>.<ext>, SVGs to svg/<name>-<id>.svg; the tree then points at them via `file` and `svgFile` (relative to this directory)."),
+				compact: z.preprocess(
+					(v) => (v === "false" ? false : v === "true" ? true : v),
+					z.boolean().optional().default(true),
+				).describe("Drop nulls, empty objects and Figma defaults (visible: true, blendMode: NORMAL, opacity: 1) and round float noise (default: true)."),
 			}),
 		},
-		async ({ nodeId, depth = 10, css = false }) => {
+		async ({ nodeId, depth = 10, css = false, exportSvg = true, assetsDir, compact = true }) => {
 			try {
 				// depth <= 0 => unlimited (no clamp); positive values pass through as-is.
 				const unlimited = depth <= 0;
@@ -53,14 +67,22 @@ export function registerDeepComponentTools(
 					: effectiveDepth;
 				logger.info({ nodeId, depth: depthLabel }, "Deep component extraction");
 
+				if (assetsDir && options.isRemoteMode) {
+					throw new Error("assetsDir writes files and is a Local Mode option — Cloud Mode has no filesystem. Omit it; SVG stays inline in `svg`.");
+				}
 				const connector = await getDesktopConnector();
-				const result = await connector.deepGetComponent(nodeId, effectiveDepth);
+				const result = await connector.deepGetComponent(nodeId, effectiveDepth, { exportSvg, exportImages: !!assetsDir });
 
 				if (!result || result.success === false) {
 					throw new Error(result?.error || "Failed to extract component");
 				}
 
-				const data = result.data || result;
+				let data = result.data || result;
+				const imageFills = countImageFills(data);
+				const imagesSkipped = data._imagesSkipped || 0;
+				const assets = assetsDir ? writeDeepAssets(data, assetsDir) : null;
+				const webHints = collectWebHints(data);
+				if (compact) data = compactDeepTree(data);
 
 				// Measure response size and warn if large
 				const responseJson = JSON.stringify(data);
@@ -87,16 +109,24 @@ return out;`,
 				const response: any = {
 					nodeId,
 					component: data,
+					...(webHints.length ? { webHints } : {}),
 					...(cssByNode ? { css: cssByNode } : {}),
 					metadata: {
 						purpose: "deep_component_development",
 						treeDepth: depthLabel,
 						responseSizeKB: sizeKB,
 						variablesResolved: data._variableMapSize || 0,
+						svgExported: data._svgExported || 0,
+						imageFills,
+						...(assets ? { assets: { dir: assets.dir, images: assets.images.length, svgs: assets.svgs.length, imagesSkipped } } : {}),
 						note: [
 							`Deep component tree extracted via Plugin API (depth ${depthLabel}).`,
 							"boundVariables are resolved to token names, collections, and codeSyntax.",
 							"INSTANCE nodes include mainComponent references (key, name, component set).",
+							assets ? `Assets saved to ${assets.dir} (paths in the tree are relative to it).` : "x/y are relative to the parent; vector art is in `svg`.",
+							!assets && imageFills ? `${imageFills} image fill(s) found — pass assetsDir to save them as files.` : null,
+							imagesSkipped ? `${imagesSkipped} image(s) were too large to transfer in one call — target a child node.` : null,
+							data._svgSkipped ? `${data._svgSkipped} more vector nodes were not exported (200 per call) — target a child node for them.` : null,
 							"Use this data to generate production-quality, token-aware, accessible code.",
 							sizeKB > 200
 								? "Response is large — consider targeting a specific child node for deeper analysis."

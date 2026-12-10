@@ -164,14 +164,17 @@ export const ImportTokensInputSchema = z
       ),
     files: z
       .array(
-        z.object({
-          path: z.string().describe("Relative or absolute filesystem path."),
-          content: z.string().describe("File contents."),
-        }),
+        z.union([
+          z.string().describe("Path of a token file to read (Local Mode)."),
+          z.object({
+            path: z.string().describe("Relative or absolute filesystem path."),
+            content: z.string().optional().describe("File contents. Leave out to read the file at path (Local Mode)."),
+          }),
+        ]),
       )
       .optional()
       .describe(
-        "Multi-file import (used for Tokens Studio's split-set format, or for projects with many DTCG source files). Mutually exclusive with `payload` and `configPath`.",
+        "Multi-file import (used for Tokens Studio's split-set format, or for projects with many DTCG source files): file paths, or {path, content} objects. Mutually exclusive with `payload` and `configPath`.",
       ),
     configPath: z
       .string()
@@ -201,7 +204,7 @@ export const ImportTokensInputSchema = z
         "Prefix to strip from input token names on import. E.g. with prefix 'ds-', a token named '--ds-color-primary' becomes 'color/primary'.",
       ),
     onConflict: ConflictResolutionSchema.optional().describe(
-      "How to resolve true two-sided conflicts (both Figma and code changed the same token since last sync). 'ask' (default) surfaces the conflict and writes nothing. 'figma-wins' / 'code-wins' apply the corresponding side. 'skip' leaves conflicted tokens alone but proceeds with the rest.",
+      "Reserved: two-sided conflict detection needs a last-sync baseline, which isn't recorded yet, so this has no effect — applying always writes the code-side value. Review the dry-run diff before applying.",
     ),
     dryRun: z
       .boolean()

@@ -38,6 +38,8 @@ permissions:
 
 jobs:
   publish:
+    # Only the upstream repo publishes to npm; forks skip this job.
+    if: github.repository == 'southleft/figma-console-mcp'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

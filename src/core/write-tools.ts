@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { createChildLogger } from "./logger.js";
+import { normalizeCssColor } from "./css-color.js";
 import { confirmStep, fingerprint, notConfirmedResult } from "./confirm.js";
 
 const logger = createChildLogger({ component: "write-tools" });
@@ -26,6 +27,8 @@ if (!node) throw new Error('Node not found: ' + P.nodeId);
 if (!(P.target in node)) throw new Error('Node type ' + node.type + ' does not support ' + P.target);
 const paints = [];
 const requested = [];
+// HSL and HSB are other ways of writing sRGB, not wider color spaces.
+const isSrgb = (s) => s === 'SRGB' || s === 'HSL' || s === 'HSB';
 for (const item of P.paints) {
   let paint;
   try { paint = figma.util.solidPaint(item.color || '#000000'); requested.push(paint.color.sourceColor ? paint.color.sourceColor.space : 'SRGB'); }
@@ -45,11 +48,37 @@ const out = { node: { id: node.id, name: node.name }, colorSpaces: spaces };
 const profile = figma.root.documentColorProfile;
 if (profile) out.documentColorProfile = profile;
 const notes = [];
-const dropped = requested.map((s, i) => (s !== 'SRGB' && spaces[i] === 'SRGB' && !P.paints[i].variableId ? i : -1)).filter(i => i >= 0);
+const dropped = requested.map((s, i) => (!isSrgb(s) && spaces[i] === 'SRGB' && !P.paints[i].variableId ? i : -1)).filter(i => i >= 0);
 if (dropped.length) notes.push('Figma keeps an OKLCH or Display P3 source color only on fully opaque paints, so ' + P.target + ' ' + dropped.join(', ') + ' (below 100% opacity) ' + (dropped.length > 1 ? 'are' : 'is') + ' stored as sRGB.');
-if (profile === 'SRGB' && spaces.some(s => s !== 'SRGB')) notes.push('This file uses the sRGB color profile, so wide-gamut colors display clamped to sRGB. The source color is kept and shows in full in a Display P3 file.');
+if (profile === 'SRGB' && spaces.some(s => !isSrgb(s))) notes.push('This file uses the sRGB color profile, so wide-gamut colors display clamped to sRGB. The source color is kept and shows in full in a Display P3 file.');
 if (notes.length) out.note = notes.join(' ');
 return out;
+`;
+
+/**
+ * Plugin script for figma_clone_node. node.clone() always lands on the current
+ * page, so the copy is put back next to the original in the same parent. In
+ * auto layout it takes the next slot; anywhere else it is offset by 20px.
+ */
+export const CLONE_NODE_BODY = `
+const node = await figma.getNodeByIdAsync(P.nodeId);
+if (!node) throw new Error('Node not found: ' + P.nodeId);
+if (!('clone' in node) || node.type === 'PAGE' || node.type === 'DOCUMENT') throw new Error('Node type ' + node.type + ' does not support cloning');
+const parent = node.parent;
+const box = node.absoluteTransform;
+const copy = node.clone();
+let placed = false;
+if (parent && 'insertChild' in parent && parent.type !== 'INSTANCE') {
+  try { parent.insertChild(parent.children.indexOf(node) + 1, copy); placed = true; } catch (e) {}
+}
+const inFlow = placed && 'layoutMode' in parent && parent.layoutMode !== 'NONE' && copy.layoutPositioning !== 'ABSOLUTE';
+if (placed && !inFlow) { copy.x = node.x + 20; copy.y = node.y + 20; }
+if (!placed) { copy.x = box[0][2] + 20; copy.y = box[1][2] + 20; }
+return {
+  node: { id: copy.id, name: copy.name, x: copy.x, y: copy.y },
+  parent: { id: copy.parent.id, name: copy.parent.name },
+  ...(placed ? {} : { note: 'The original sits inside ' + (parent ? parent.type : 'nothing') + ', which cannot take another child, so the copy was put on the page next to it.' }),
+};
 `;
 
 /**
@@ -133,12 +162,9 @@ async function setCssPaints(
 	},
 	message: string,
 ) {
-	const result = await connector.executeCodeViaUI(
-		`const P = ${JSON.stringify(payload)};\n${CSS_PAINT_BODY}`,
-		15000,
-	);
-	if (!result?.success)
-		throw new Error(result?.error || `Failed to set ${payload.target}`);
+	const paints = payload.paints.map((p: any) => (typeof p?.color === "string" ? { ...p, color: normalizeCssColor(p.color) } : p));
+	const result = await connector.executeCodeViaUI(`const P = ${JSON.stringify({ ...payload, paints })};\n${CSS_PAINT_BODY}`, 15000);
+	if (!result?.success) throw new Error(result?.error || `Failed to set ${payload.target}`);
 	return {
 		content: [
 			{
@@ -149,6 +175,14 @@ async function setCssPaints(
 	};
 }
 
+/**
+ * The plugin reports a failed command as { success: false, error } rather than
+ * throwing, so a tool that only reads the result would report success (or
+ * crash on a missing field) when Figma refused the change.
+ */
+function ensureOk(result: any, fallback: string): void {
+	if (!result || result.success === false) throw new Error(result?.error || fallback);
+}
 
 /**
  * Name, size and owning file of a collection, for the delete confirmation.
@@ -324,6 +358,7 @@ export function registerWriteTools(
 						modeId as string,
 						value,
 					);
+					ensureOk(result, "Failed to update variable");
 					variable = result.variable;
 					updated.push("value");
 				}
@@ -333,6 +368,7 @@ export function registerWriteTools(
 						variableId,
 						description as string,
 					);
+					ensureOk(result, "Failed to set variable description");
 					variable = result.variable || variable;
 					updated.push("description");
 				}
@@ -497,6 +533,7 @@ return { id: variable.id, name: variable.name, resolvedType: variable.resolvedTy
 					initialModeName,
 					additionalModes,
 				});
+				ensureOk(result, "Failed to create variable collection");
 
 				return {
 					content: [
@@ -548,6 +585,7 @@ return { id: variable.id, name: variable.name, resolvedType: variable.resolvedTy
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.deleteVariable(variableId);
+				ensureOk(result, "Failed to delete variable");
 
 				return {
 					content: [
@@ -650,6 +688,7 @@ return { id: variable.id, name: variable.name, resolvedType: variable.resolvedTy
 				}
 
 				const result = await connector.deleteVariableCollection(collectionId);
+				ensureOk(result, "Failed to delete variable collection");
 
 				return {
 					content: [
@@ -708,6 +747,7 @@ return { id: variable.id, name: variable.name, resolvedType: variable.resolvedTy
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.renameVariable(variableId, newName);
+				ensureOk(result, "Failed to rename variable");
 
 				return {
 					content: [
@@ -765,6 +805,7 @@ return { id: variable.id, name: variable.name, resolvedType: variable.resolvedTy
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.addMode(collectionId, modeName);
+				ensureOk(result, "Failed to add mode");
 
 				return {
 					content: [
@@ -831,6 +872,7 @@ return { id: variable.id, name: variable.name, resolvedType: variable.resolvedTy
 					modeId,
 					newName,
 				);
+				ensureOk(result, "Failed to rename mode");
 
 				return {
 					content: [
@@ -1037,7 +1079,7 @@ return {
 							value: z
 								.union([z.string(), z.number(), z.boolean()])
 								.describe(
-									"New value. COLOR: hex like '#FF0000'. FLOAT: number. STRING: text. BOOLEAN: true/false.",
+									"New value. COLOR: hex like '#FF0000'. FLOAT: number. STRING: text. BOOLEAN: true/false. To alias another variable, pass its ID (e.g. 'VariableID:1:23').",
 								),
 						}),
 					)
@@ -1071,7 +1113,10 @@ for (const u of updates) {
     const variable = await figma.variables.getVariableByIdAsync(u.variableId);
     if (!variable) throw new Error('Variable not found: ' + u.variableId);
     const isColor = variable.resolvedType === 'COLOR';
-    const processed = isColor && typeof u.value === 'string' ? hexToRgba(u.value) : motionValue(variable.resolvedType, u.value);
+    // Same alias form batch create accepts: a 'VariableID:…' string.
+    const processed = typeof u.value === 'string' && u.value.startsWith('VariableID:')
+      ? { type: 'VARIABLE_ALIAS', id: u.value }
+      : isColor && typeof u.value === 'string' ? hexToRgba(u.value) : motionValue(variable.resolvedType, u.value);
     variable.setValueForMode(u.modeId, processed);
     results.push({ success: true, variableId: u.variableId, name: variable.name });
   } catch (err) {
@@ -2192,7 +2237,7 @@ return {
 		"figma_clone_node",
 		{
 			description:
-				"Duplicate a node. The clone is placed at a slight offset from the original.",
+				"Duplicate a node. The copy goes into the same parent right after the original: the next slot in auto layout, otherwise offset 20px right and down. Inside an instance it goes on the page instead.",
 			inputSchema: z.object({
 				nodeId: z.string().describe("The node ID to clone"),
 			}),
@@ -2200,21 +2245,25 @@ return {
 		async ({ nodeId }) => {
 			try {
 				const connector = await getDesktopConnector();
-				const result = await connector.cloneNode(nodeId);
+				const result = await connector.executeCodeViaUI(`const P = ${JSON.stringify({ nodeId })};\n${CLONE_NODE_BODY}`, 15000);
 
-				if (!result.success) {
-					throw new Error(result.error || "Failed to clone node");
+				if (!result?.success) {
+					throw new Error(result?.error || "Failed to clone node");
 				}
 
+				const { node, ...rest } = result.result;
 				return {
 					content: [
 						{
 							type: "text" as const,
-							text: JSON.stringify({
-								success: true,
-								message: "Node cloned",
-								clonedNode: result.node,
-							}),
+							text: JSON.stringify(
+								{
+									success: true,
+									message: "Node cloned",
+									clonedNode: node,
+									...rest,
+								},
+							),
 						},
 					],
 				};
@@ -2710,12 +2759,18 @@ while (ancestor && ancestor.type !== "PAGE") {
 	if (isArrangementContainer(ancestor)) previousContainers.push(ancestor);
 	ancestor = ancestor.parent;
 }
+// Where the arranged container goes: the set's own parent (a section or
+// frame), or on a re-run the parent of its outermost previous container.
+// It used to always land on the page, pulling sets out of their section.
+const outermost = previousContainers[previousContainers.length - 1];
+const home = (outermost || componentSet).parent;
 if (previousContainers.length > 0) {
 	page.appendChild(componentSet);
 }
 // A previous container of this set that it was later moved out of (tagged
-// by this tool since #53).
-for (const n of page.children) {
+// by this tool since #53). Containers can sit inside sections now, so look
+// through the whole page, not just its top level.
+for (const n of page.findAllWithCriteria({ types: ["FRAME"] })) {
 	if (isArrangementContainer(n) && n.getPluginData(ARRANGED_SET_KEY) === componentSet.id && previousContainers.indexOf(n) === -1) {
 		previousContainers.push(n);
 	}
@@ -2987,9 +3042,23 @@ componentSetWrapper.layoutSizingVertical = 'FIXED';
 
 contentRow.appendChild(gridColumn);
 
-// Position container at original location
-containerFrame.x = csAbsX - CONTAINER_PADDING - 120;  // Account for row labels width
-containerFrame.y = csAbsY - CONTAINER_PADDING - TITLE_FONT_SIZE - 24 - COLUMN_HEADER_HEIGHT - gap;
+// Position container at original location, inside the set's home when it
+// can take a child (not removed with an old container, not an instance).
+const targetX = csAbsX - CONTAINER_PADDING - 120;  // Account for row labels width
+const targetY = csAbsY - CONTAINER_PADDING - TITLE_FONT_SIZE - 24 - COLUMN_HEADER_HEIGHT - gap;
+if (home && home.type !== "PAGE" && !home.removed && home.type !== "INSTANCE" && "appendChild" in home) {
+	home.appendChild(containerFrame);
+	containerFrame.x = targetX - home.absoluteTransform[0][2];
+	containerFrame.y = targetY - home.absoluteTransform[1][2];
+} else {
+	containerFrame.x = targetX;
+	containerFrame.y = targetY;
+}
+// The offsets above are estimates (row labels can be far narrower than 120px),
+// so each re-run walked the container ~90px left. Measure where the set
+// actually landed and shift the container so the set stays where it was.
+containerFrame.x += csAbsX - componentSet.absoluteTransform[0][2];
+containerFrame.y += csAbsY - componentSet.absoluteTransform[1][2];
 
 // Select and zoom to show result
 figma.currentPage.selection = [containerFrame];
@@ -3167,7 +3236,7 @@ SIZE GUIDANCE: hard cap 100 variants. The timeout auto-scales with variant count
 					.string()
 					.optional()
 					.describe(
-						"Node ID of the container (frame/section) to create the set in. Defaults to the current page.",
+						"Node ID of the container (frame/section) to create the set in. Defaults to where the components already are (their section or frame), else the current page.",
 					),
 				position: z
 					.object({ x: z.number(), y: z.number() })

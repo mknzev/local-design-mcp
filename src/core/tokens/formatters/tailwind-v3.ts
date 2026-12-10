@@ -35,6 +35,7 @@
 import type { Token, TokenDocument, TokenSet, TokenValue } from "../types.js";
 import { buildTokenIndex, pickPrimaryMode, isOpaqueLibraryRef, resolveAliasChain } from "../alias-resolver.js";
 import type { FormatOptions, FormatResult } from "./index.js";
+import { cssStructuredLiteral } from "./css-literal.js";
 import { renderGradient } from "./gradient.js";
 
 export function formatTailwindV3(
@@ -253,6 +254,8 @@ function formatTokenValue(
     return null;
   }
 
+  const structured = cssStructuredLiteral(effective.literal, token.type);
+  if (structured !== undefined) return JSON.stringify(structured);
   if (typeof effective.literal === "number") {
     if (token.type === "dimension") return JSON.stringify(`${effective.literal}px`);
     return String(effective.literal);

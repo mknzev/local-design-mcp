@@ -199,12 +199,13 @@ export class CloudWebSocketConnector implements IFigmaConnector {
 		return this.sendCommand('GET_ANNOTATION_CATEGORIES', {}, 5000);
 	}
 
-	async deepGetComponent(nodeId: string, depth?: number): Promise<any> {
+	async deepGetComponent(nodeId: string, depth?: number, options?: { exportSvg?: boolean; exportImages?: boolean }): Promise<any> {
 		// Same as WebSocketConnector (#86): depth <= 0 means unlimited, so it
 		// must not collapse to 10 via `||`.
 		const unlimited = typeof depth === "number" && depth <= 0;
 		const sentDepth = (depth === undefined || depth === null) ? 10 : depth;
-		return this.sendCommand('DEEP_GET_COMPONENT', { nodeId, depth: sentDepth }, unlimited ? 120000 : 30000);
+		const exportSvg = options?.exportSvg !== false;
+		return this.sendCommand('DEEP_GET_COMPONENT', { nodeId, depth: sentDepth, exportSvg, exportImages: !!options?.exportImages }, unlimited || options?.exportImages ? 120000 : 30000);
 	}
 
 	async analyzeComponentSet(nodeId: string): Promise<any> {
@@ -242,7 +243,8 @@ export class CloudWebSocketConnector implements IFigmaConnector {
 			if (options.variant) params.variant = options.variant;
 			if (options.parentId) params.parentId = options.parentId;
 		}
-		return this.sendCommand('INSTANTIATE_COMPONENT', params);
+		// Library imports can wait up to 15s + 15s in the plugin; outlast them.
+		return this.sendCommand('INSTANTIATE_COMPONENT', params, 45000);
 	}
 
 	async createComponentSet(params: {
@@ -385,6 +387,7 @@ export class CloudWebSocketConnector implements IFigmaConnector {
 		const params: any = { nodeId };
 		if (options?.format) params.format = options.format;
 		if (options?.scale) params.scale = options.scale;
+		if (options?.fullResolution) params.fullResolution = true;
 		return this.sendCommand('CAPTURE_SCREENSHOT', params, 30000);
 	}
 

@@ -4,6 +4,15 @@ import { createChildLogger } from "./logger.js";
 
 const logger = createChildLogger({ component: "slides-tools" });
 
+/**
+ * The plugin reports refusals (wrong file type, missing node) as
+ * { success: false, error } rather than throwing; without this the tool
+ * returned them as a normal, non-error result.
+ */
+function throwIfFailed(result: any): void {
+	if (result && result.success === false) throw new Error(result.error || "The Desktop Bridge plugin refused the command");
+}
+
 /** Maximum text length for slide content */
 const MAX_TEXT_LENGTH = 10000;
 /** Maximum font size */
@@ -84,6 +93,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.listSlides();
+				throwIfFailed(result);
 				return {
 					content: [
 						{
@@ -130,6 +140,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.getSlideContent({ slideId });
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -161,6 +172,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.getSlideGrid();
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -194,6 +206,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.getSlideTransition({ slideId });
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -225,6 +238,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.getTextStyles();
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -255,6 +269,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.getFocusedSlide();
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -303,6 +318,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.createSlide({ row, col });
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -339,6 +355,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.deleteSlide({ slideId });
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -375,6 +392,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.duplicateSlide({ slideId });
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -413,6 +431,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.reorderSlides({ grid });
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -464,6 +483,7 @@ export function registerSlidesTools(
 					duration,
 					curve,
 				});
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -500,6 +520,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.skipSlide({ slideId, skip });
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -612,6 +633,7 @@ export function registerSlidesTools(
 					letterSpacing,
 					textCase,
 				});
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -671,6 +693,7 @@ export function registerSlidesTools(
 					height,
 					fillColor,
 				});
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -711,6 +734,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.setSlideBackground({ slideId, color });
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -748,6 +772,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.setSlidesViewMode({ mode });
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};
@@ -784,6 +809,7 @@ export function registerSlidesTools(
 			try {
 				const connector = await getDesktopConnector();
 				const result = await connector.focusSlide({ slideId });
+				throwIfFailed(result);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
 				};

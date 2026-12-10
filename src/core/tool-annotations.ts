@@ -62,6 +62,7 @@ export const TOOL_KINDS: Record<string, ToolKind> = {
 	figma_manage_dev_resources: "destructive", // delete removes links (asks first)
 	// ── Connection, console, status ──────────────────────────────────────────
 	figma_get_status: "read",
+	figma_get_local_pairing_code: "session", // issues a one-time code (only with --local-pairing)
 	figma_diagnose: "read",
 	figma_list_open_files: "read",
 	figma_get_console_logs: "read",
@@ -99,6 +100,7 @@ export const TOOL_KINDS: Record<string, ToolKind> = {
 	figma_get_annotation_categories: "read",
 	figma_get_slots: "read",
 	figma_get_animations: "read",
+	figma_animations_to_css: "read",
 	figma_get_code_layers: "read",
 	figma_list_shaders: "read",
 	figma_analyze_component_set: "read",
@@ -113,6 +115,7 @@ export const TOOL_KINDS: Record<string, ToolKind> = {
 	figma_audit_component_accessibility: "read",
 	figma_scan_code_accessibility: "read",
 	figma_check_design_parity: "read",
+	figma_compare_render: "file", // writes figma/render/diff PNGs to outDir (temp dir by default)
 	figma_audit_design_system_report: "read",
 	figma_audit_design_system: "read",
 	ds_dashboard_refresh: "read",

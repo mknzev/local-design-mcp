@@ -17,6 +17,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { createChildLogger } from "./logger.js";
+import { animationsToCss, presetLabel } from "./motion-css.js";
 
 const logger = createChildLogger({ component: "motion-tools" });
 
@@ -340,7 +341,7 @@ async function readAnimations(node) {
   const styles = [];
   for (const a of node.animationStyles || []) styles.push(await readStyle(a));
   return {
-    id: node.id, name: node.name, type: node.type,
+    id: node.id, name: node.name, type: node.type, width: node.width, height: node.height,
     timelines: (node.timelines || []).map(t => ({ id: t.id, duration: r3(t.duration) })),
     animationStyles: styles,
     keyframeTracks: await readTracks(node),
@@ -535,8 +536,17 @@ export function validateVideoSettings(args: {
 	return null;
 }
 
+/** Figma returns preset names as i18n keys ("motion.preset_name.position"): show readable names. */
+function readableNames<T>(data: T): T {
+	if (Array.isArray(data)) return data.map(readableNames) as unknown as T;
+	if (!data || typeof data !== "object") return data;
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(data as Record<string, unknown>)) out[k] = k === "name" && typeof v === "string" ? presetLabel(v) : readableNames(v);
+	return out as T;
+}
+
 function ok(data: unknown) {
-	return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
+	return { content: [{ type: "text" as const, text: JSON.stringify(readableNames(data)) }] };
 }
 
 function fail(tool: string, error: unknown) {
@@ -618,6 +628,29 @@ export function registerMotionTools(
 				);
 			} catch (error) {
 				return fail("figma_get_animations", error);
+			}
+		},
+	);
+
+	server.registerTool(
+		"figma_animations_to_css",
+		{
+			description: "Convert the Figma Motion animations of a frame (and everything animated inside it) into ready CSS: one @keyframes per animated property and an `animation` rule per layer class. Handles what is easy to get wrong by hand — translate/scale/rotate as independent properties (several animations on one layer don't overwrite `transform`), Figma's per-keyframe easing moved to the CSS keyframe that starts the segment, delays from timeline offsets, fill-mode both, rotation direction, and spring easings (GENTLE, QUICK, BOUNCY, SLOW, custom) sampled into CSS linear(). Returns css, the class to put on each layer's element, and notes about parts CSS cannot express (Path trim, text stagger, effect keyframes). Verify the result with figma_compare_render atTime. Requires Desktop Bridge and the Motion API (beta).",
+			inputSchema: z.object({
+			nodeId: z.string().optional().describe("Frame whose timeline to convert (its animated descendants are included). Defaults to the selection"),
+			prefix: z.string().optional().default("anim").describe("Class name prefix (default 'anim' → .anim-<layer-name>)"),
+			fileKey: fileKeySchema,
+			}),
+		},
+		async ({ nodeId, prefix, fileKey }) => {
+			try {
+				const res = await run(getDesktopConnector, motionScript({ nodeId, includeDescendants: true, limit: 500 }, GET_ANIMATIONS_BODY), 30000, fileKey);
+				const nodes = [res.node, ...(res.descendants || [])].filter((n: any) => n.animationStyles?.length || n.keyframeTracks?.length);
+				if (!nodes.length) throw new Error("Nothing is animated in this node. Animate layers with figma_apply_animation first.");
+				const out = animationsToCss(nodes, { prefix });
+				return ok({ ...out, how_to_use: "Add each className to the element that renders that layer, paste css into your stylesheet, then check frames with figma_compare_render({ nodeId, url, atTime: [0, 0.3, 0.6, 1] })." });
+			} catch (error) {
+				return fail("figma_animations_to_css", error);
 			}
 		},
 	);

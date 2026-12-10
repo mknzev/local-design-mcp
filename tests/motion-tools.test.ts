@@ -143,6 +143,7 @@ describe("motion tools", () => {
 		const server = mockServer();
 		registerMotionTools(server as any, async () => ({}));
 		expect(Object.keys(server.tools).sort()).toEqual([
+			"figma_animations_to_css",
 			"figma_apply_animation",
 			"figma_export_animation",
 			"figma_get_animations",
